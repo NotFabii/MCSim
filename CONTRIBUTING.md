@@ -1,8 +1,8 @@
 # Contributing to MCSim
 
-Welcome, RLGym / CARL / Minecraft PvP RL community!
+Welcome, RLGym & Minecraft PvP RL community!
 
-MCSim aims to be the **CARL / RocketSim of Modern Minecraft PvP** — a clean, bytecode-accurate, GPU-resident CUDA simulator that enables massive-scale self-play RL on consumer GPUs.
+MCSim aims to be the **GPU-accelerated simulator standard for Modern Minecraft PvP** — a clean, bytecode-accurate, GPU-resident CUDA simulator that enables massive-scale self-play RL on consumer GPUs.
 
 ## Core Design Principles
 

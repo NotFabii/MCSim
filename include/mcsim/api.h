@@ -85,7 +85,7 @@ MCSIM_API void         mcsim_destroy(MCSimHandle* handle);
 MCSIM_API int32_t mcsim_reset_gpu(MCSimHandle* handle, const uint8_t* mask_gpu, float* obs_gpu);
 MCSIM_API int32_t mcsim_reset_host(MCSimHandle* handle, float* obs_host);
 
-// Zero-copy GPU step (CARL-style: all pointers reside in CUDA device memory!)
+// Zero-copy GPU step (all pointers reside in CUDA device memory)
 // actions_discrete_gpu: int8[num_envs * 2 * 7]
 // actions_aim_gpu:      float[num_envs * 2 * 2]
 // obs_gpu:              float[num_envs * 2 * 44]  (optional, NULL to skip)

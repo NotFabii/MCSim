@@ -1,6 +1,6 @@
 # MCSim — CUDA-Accelerated Modern Minecraft PvP Simulator
 
-**CARL (CUDA-Accelerated Rocket League) for Modern Minecraft PvP.**
+**GPU-resident CUDA simulator for Modern Minecraft PvP Reinforcement Learning.**
 
 `MCSim` is an ultra-fast, GPU-resident CUDA simulator for **Modern Minecraft Java Edition PvP (`26.4` / 1.21+)** designed for massive-scale self-play Reinforcement Learning. Every movement, hit-registration, armor, knockback, and cooldown equation is audited directly against official Minecraft Java Edition `26.4` bytecode (`javap -c -p`) and executed in parallel on NVIDIA GPUs in warp-coalesced Structure-of-Arrays (SoA) memory with **zero host-device transfers per step**.
 
@@ -62,7 +62,7 @@ ctest --test-dir build --output-on-failure
 ./build/mcsim_benchmark
 ```
 
-### 3. Zero-Copy PyTorch CUDA Usage (CARL-style)
+### 3. Zero-Copy PyTorch CUDA Usage
 ```python
 import torch
 from mcsim import MCSim, SimConfig
@@ -125,7 +125,7 @@ MCSim/
 - [ ] **v0.3 — Visualizer & Sim-to-Real**: Live Minestom Spectator Bridge ("RLViser for MC") & ONNX deployment into real Minecraft 26.4 (Fabric client mod / Azalea bot / server NPC).
 - [ ] **v0.4 — More Modern Kits**: Axe + Shield (5-tick raise delay, 5s Axe disable, Crossbow), DiaPot/NethPot (Splash Potions, Gapples, Ender Pearls, Netherite KB resistance), SMP / Mace / Crystal PvP.
 
-Contributions from the **RLGym**, **CARL**, and **Minecraft PvP** communities are very welcome! See [CONTRIBUTING.md](CONTRIBUTING.md).
+Contributions from the **RLGym** and **Minecraft PvP** communities are very welcome! See [CONTRIBUTING.md](CONTRIBUTING.md).
 
 ## License
 

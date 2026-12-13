@@ -24,7 +24,7 @@ class StepOutput:
 
 
 class MCSim:
-    """CARL-style GPU-resident vectorized Minecraft 26.4 Sword PvP simulator.
+    """GPU-resident vectorized Minecraft 26.4 Sword PvP simulator.
 
     Supports both:
       - Zero-copy CUDA stepping directly on PyTorch GPU tensors (`step_torch`, `reset_torch`)
@@ -70,7 +70,7 @@ class MCSim:
         self.close()
 
     # ------------------------------------------------------------------
-    # Zero-copy PyTorch CUDA API (CARL-style: zero host-device copies!)
+    # Zero-copy PyTorch CUDA API (all tensors remain in GPU memory)
     # ------------------------------------------------------------------
     def _ensure_torch_buffers(self) -> Dict[str, Any]:
         if self._torch_bufs is not None:

@@ -276,7 +276,7 @@ MCSIM_HD void step_arena_impl(ArenaSoA& soa,
         done_out[env_id] = done;
     }
 
-    // Auto-reset finished arenas in-place on GPU (CARL / IsaacGym convention)
+    // Auto-reset finished arenas in-place on GPU
     if (done != mc::DONE_RUNNING && cfg.auto_reset) {
         reset_arena_impl(soa, env_id, cfg);
         p0 = load_player(soa, env_id, 0);
