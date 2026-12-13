@@ -279,6 +279,12 @@ static void test_cpu_vs_gpu_parity() {
     std::vector<float> yaw(N*2), pitch(N*2), hp(N*2), fd(N*2), lh(N*2), sat(N*2), exh(N*2);
     std::vector<int32_t> at(N*2), ht(N*2), dc(N*2), nj(N*2), fl(N*2), ft(N*2), tc(N);
     std::vector<uint8_t> og(N*2), sp(N*2), cr(N*2), hc(N*2), ds(N);
+    std::vector<uint8_t> ss(N*2), uk(N*2), xl(N*2), ic(N*2);
+    std::vector<int16_t> ut(N*2), sc(N*2), ar(N*2), hp_p(N*2), sp_p(N*2), st_p(N*2), fi(N*2), spd_t(N*2), str_t(N*2);
+    constexpr int32_t MP = mcsim::mc::MAX_PROJECTILES_PER_ARENA;
+    std::vector<mcsim::real_t> px(N*MP), py(N*MP), pz(N*MP), pvx(N*MP), pvy(N*MP), pvz(N*MP);
+    std::vector<uint8_t> po(N*MP), pk(N*MP), pc(N*MP);
+    std::vector<int16_t> pa(N*MP);
     std::vector<uint64_t> rng(N);
 
     cpu.x = x.data(); cpu.y = y.data(); cpu.z = z.data();
@@ -291,6 +297,17 @@ static void test_cpu_vs_gpu_parity() {
     cpu.food_level = fl.data(); cpu.food_tick_timer = ft.data();
     cpu.on_ground = og.data(); cpu.is_sprinting = sp.data();
     cpu.is_crouching = cr.data(); cpu.horiz_collision = hc.data();
+    cpu.selected_slot = ss.data(); cpu.use_kind = uk.data();
+    cpu.crossbow_loaded = xl.data(); cpu.item_cooldown = ic.data();
+    cpu.use_ticks = ut.data(); cpu.shield_cooldown = sc.data();
+    cpu.arrows = ar.data(); cpu.heal_pots = hp_p.data();
+    cpu.speed_pots = sp_p.data(); cpu.strength_pots = st_p.data();
+    cpu.food_items = fi.data(); cpu.speed_ticks = spd_t.data();
+    cpu.strength_ticks = str_t.data();
+    cpu.proj_x = px.data(); cpu.proj_y = py.data(); cpu.proj_z = pz.data();
+    cpu.proj_vx = pvx.data(); cpu.proj_vy = pvy.data(); cpu.proj_vz = pvz.data();
+    cpu.proj_owner = po.data(); cpu.proj_kind = pk.data();
+    cpu.proj_is_crit = pc.data(); cpu.proj_age = pa.data();
     cpu.tick_count = tc.data(); cpu.rng_state = rng.data(); cpu.done_state = ds.data();
 
     for (int32_t e = 0; e < N; ++e) {
@@ -339,6 +356,7 @@ static void test_cpu_vs_gpu_parity() {
                 d[4] = 0;
                 d[5] = static_cast<int8_t>((step % 13 == 0) ? 1 : 0);
                 d[6] = 0;
+                d[7] = -1;
                 a[0] = static_cast<float>(static_cast<int>((r >> 8) & 15ULL) - 7) * 0.5f;
                 a[1] = 0.0f;
             }
@@ -354,7 +372,8 @@ static void test_cpu_vs_gpu_parity() {
                 int8_t* d = act_disc.data() + slot * mcsim::mc::DISCRETE_ACTION_DIM;
                 float*  a = act_aim.data()  + slot * mcsim::mc::AIM_ACTION_DIM;
                 out.forward = d[0]; out.strafe = d[1]; out.jump = d[2];
-                out.sprint = d[3]; out.sneak = d[4]; out.attack = d[5]; out.reserved = d[6];
+                out.sprint = d[3]; out.sneak = d[4]; out.attack = d[5];
+                out.use_item = d[6]; out.item_slot = d[7];
                 out.delta_yaw = a[0]; out.delta_pitch = a[1];
             };
             load_a(e * 2 + 0, a0);
@@ -402,12 +421,125 @@ static void test_cpu_vs_gpu_parity() {
                 N, STEPS, max_pos_err, max_hp_err, total_hits, total_crits, total_kills);
 }
 
+static void test_axe_kit_shield_bow_crossbow() {
+    auto cfg = mcsim::default_axe_config();
+    cfg.enable_natural_regen = 0;
+
+    // 1. Shield 5-tick raise delay & Axe 100-tick shield disable
+    auto a = make_player(0, 0, 0, 0, 0);
+    auto b = make_player(0, 0, 2.2f, 180, 0);
+    a.selected_slot = 1; // Diamond Axe
+    a.attack_ticker = 25;
+    b.selected_slot = 0;
+    b.use_kind = mcsim::mc::USE_SHIELD;
+    b.use_ticks = 4; // Only 4 ticks -> NOT blocking yet!
+    CHECK(!mcsim::is_shield_blocking_from(b, a.x, a.z, cfg), "Shield must NOT block before 5-tick raise delay");
+
+    b.use_ticks = 5; // 5 ticks -> NOW blocking!
+    CHECK(mcsim::is_shield_blocking_from(b, a.x, a.z, cfg), "Shield must block at 5 ticks from front");
+
+    mcsim::PlayerAction swing{};
+    swing.attack = 1;
+    uint64_t rng = 123ULL;
+    mcsim::StepEvent ea{}, eb{};
+    mcsim::resolve_attack(a, b, swing, cfg, rng, ea, eb);
+    CHECK_NEAR(ea.damage_dealt, 0.0f, 1e-6f, "Blocked axe swing deals 0 damage");
+    CHECK(b.shield_cooldown == 100, "Axe must disable blocking shield for 100 ticks (5s)");
+    CHECK(b.use_kind == mcsim::mc::USE_NONE, "Disabled shield stops active blocking");
+    CHECK((ea.flags & mcsim::mc::FLAG_SPECIAL_EVENT) != 0, "Axe attacker gets shield-disable event flag");
+
+    // 2. Crossbow 25-tick charge, slot-swap persistence, and 3.15 arrow shot
+    mcsim::ProjectileState projs[mcsim::mc::MAX_PROJECTILES_PER_ARENA]{};
+    auto shooter = make_player(0, 0, 0, 0, 0);
+    auto target  = make_player(0, 0, 7.0f, 180, 0);
+    shooter.arrows = 6;
+    mcsim::PlayerAction xbow_act{};
+    xbow_act.item_slot = 2;
+    xbow_act.use_item = 1;
+    for (int t = 0; t < 25; ++t) {
+        mcsim::StepEvent e{};
+        mcsim::tick_item_use_and_slots(shooter, 0, xbow_act, cfg, projs, e);
+        xbow_act.item_slot = -1;
+    }
+    CHECK(shooter.crossbow_loaded == 1, "Crossbow must be loaded after 25 ticks");
+    CHECK(shooter.arrows == 5, "Crossbow load consumes 1 arrow");
+    // Swap to Sword and back -> crossbow stays loaded!
+    mcsim::PlayerAction swap_sw{}; swap_sw.item_slot = 0;
+    mcsim::StepEvent e_sw{};
+    mcsim::tick_item_use_and_slots(shooter, 0, swap_sw, cfg, projs, e_sw);
+    CHECK(shooter.crossbow_loaded == 1, "Crossbow stays loaded across slot swaps");
+    shooter.item_cooldown = 0;
+    mcsim::PlayerAction fire_xb{}; fire_xb.item_slot = 2; fire_xb.use_item = 1;
+    mcsim::tick_item_use_and_slots(shooter, 0, fire_xb, cfg, projs, e_sw);
+    CHECK(shooter.crossbow_loaded == 0, "Crossbow fires loaded arrow on right-click");
+    CHECK(projs[0].kind == mcsim::mc::PROJ_ARROW, "Arrow projectile spawned");
+    CHECK_NEAR(projs[0].vz, 3.15f, 1e-3f, "Crossbow arrow launch velocity must be 3.15 bpt");
+
+    // Fly arrow into target
+    bool arrow_hit = false;
+    for (int t = 0; t < 10; ++t) {
+        mcsim::StepEvent es{}, et{};
+        mcsim::tick_projectiles(projs, shooter, target, es, et, cfg, rng);
+        if (es.damage_dealt > 0.0f) { arrow_hit = true; break; }
+    }
+    CHECK(arrow_hit, "Crossbow arrow must hit target and deal damage");
+    std::printf("[PASS] test_axe_kit_shield_bow_crossbow (target HP after crossbow=%.2f)\n", target.health);
+}
+
+static void test_diapot_kit_potions_prot4_sharp5() {
+    auto cfg = mcsim::default_diapot_config();
+
+    // 1. Sharpness V (10.0) + Strength II (+6.0) = 16.0 raw vs Full Diamond + Protection IV (EPF 16):
+    // Armor: g = 20 - 16/4 = 16.0 -> 16 * (1 - 16/25) = 5.76
+    // Prot IV: 5.76 * (1 - 16/25) = 5.76 * 0.36 = 2.0736 HP!
+    float expected = 16.0f * (1.0f - 16.0f / 25.0f) * (1.0f - 16.0f / 25.0f);
+    float actual = mcsim::compute_damage_after_armor_and_prot(16.0f, cfg);
+    CHECK_NEAR(actual, expected, 1e-5f, "Sharp V + Strength II vs Prot IV Diamond must be 2.0736 HP");
+
+    // 2. Splash Potion of Healing II thrown downward heals player cleanly
+    mcsim::ProjectileState projs[mcsim::mc::MAX_PROJECTILES_PER_ARENA]{};
+    auto p0 = make_player(0, 0, 0, 0, 85.0f); // Looking down at feet
+    auto p1 = make_player(0, 0, 10.0f, 180, 0);
+    p0.health = 10.0f;
+    p0.heal_pots = 28;
+    mcsim::PlayerAction pot_act{};
+    pot_act.item_slot = 1; // Splash Heal II
+    pot_act.use_item = 1;
+    mcsim::StepEvent e0{}, e1{};
+    mcsim::tick_item_use_and_slots(p0, 0, pot_act, cfg, projs, e0);
+    CHECK(p0.heal_pots == 27, "Throwing Splash Heal II decrements count");
+    CHECK(projs[0].kind == mcsim::mc::PROJ_SPLASH_HEAL2, "Splash Heal II projectile spawned");
+    uint64_t rng = 55ULL;
+    for (int t = 0; t < 20; ++t) {
+        mcsim::tick_projectiles(projs, p0, p1, e0, e1, cfg, rng);
+        if (projs[0].kind == mcsim::mc::PROJ_NONE) break;
+    }
+    CHECK(p0.health > 16.5f && p0.health <= 18.01f, "Splash Heal II at feet heals ~7-8 HP");
+    CHECK_NEAR(p1.health, 20.0f, 1e-5f, "Distant opponent unaffected by self-splash");
+
+    // 3. Speed II (+40% movement speed)
+    auto sp = make_player(0, 0, 0, 0, 0);
+    sp.speed_ticks = 200;
+    cfg.arena_half_x = 1000.0f; cfg.arena_half_z = 1000.0f; cfg.enable_natural_regen = 0;
+    mcsim::PlayerAction walk{}; walk.forward = 1;
+    for (int i = 0; i < 80; ++i) mcsim::tick_player_movement(sp, walk, cfg);
+    float zb = static_cast<float>(sp.z);
+    mcsim::tick_player_movement(sp, walk, cfg);
+    float speed2_mps = (static_cast<float>(sp.z) - zb) * 20.0f;
+    CHECK_NEAR(speed2_mps, 4.31718f * 1.4f, 1e-2f, "Speed II walk speed must be 1.4x vanilla walk speed");
+
+    std::printf("[PASS] test_diapot_kit_potions_prot4_sharp5 (prot4_hit=%.4f, healed_hp=%.2f, speed2=%.2f m/s)\n",
+                actual, p0.health, speed2_mps);
+}
+
 int main() {
     test_walk_and_sprint_speed();
     test_jump_arc_and_sprint_jump();
     test_diamond_sword_armor_and_crits();
     test_iframes_and_damage_diff_override();
     test_reach_raycast();
+    test_axe_kit_shield_bow_crossbow();
+    test_diapot_kit_potions_prot4_sharp5();
     test_cpu_vs_gpu_parity();
     std::printf("\nALL MCSIM PHYSICS & CUDA PARITY TESTS PASSED!\n");
     return 0;

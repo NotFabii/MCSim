@@ -117,7 +117,6 @@ MCSIM_HD void move_and_collide_arena(PlayerState& p, const SimConfig& cfg) {
         if (p.fall_distance > mc::SAFE_FALL_DISTANCE && cfg.enable_fall_damage) {
             const float raw_fall = ceilf(p.fall_distance - mc::SAFE_FALL_DISTANCE);
             if (raw_fall > 0.0f) {
-                // Fall damage bypasses armor (only reduced by Feather Falling / Prot EPF)
                 float fall_dmg = raw_fall;
                 if (cfg.protection_epf > 0.0f) {
                     const float epf = clamp_f(cfg.protection_epf, 0.0f, 20.0f);
@@ -130,7 +129,6 @@ MCSIM_HD void move_and_collide_arena(PlayerState& p, const SimConfig& cfg) {
     } else if (act_dy < real_t(0)) {
         p.fall_distance -= static_cast<float>(act_dy);
     } else if (act_dy > real_t(0)) {
-        // Rising does not accumulate fall distance (matches vanilla jump apex behavior)
         p.fall_distance = 0.0f;
     }
 
@@ -143,7 +141,6 @@ MCSIM_HD void move_and_collide_arena(PlayerState& p, const SimConfig& cfg) {
     if (on_ground_now && p.is_sprinting) {
         const float horiz_dist = sqrtf(static_cast<float>(act_dx * act_dx + act_dz * act_dz));
         if (horiz_dist > 0.0f) {
-            // Vanilla rounds cm = round(dist * 100), exhaustion += 0.1f * cm * 0.01f
             add_exhaustion(p, mc::EXHAUSTION_SPRINT_PER_M * horiz_dist, cfg);
         }
     }
@@ -162,6 +159,10 @@ MCSIM_HD void tick_player_movement(PlayerState& p, const PlayerAction& act, cons
     if (p.hurt_time > 0)       p.hurt_time--;
     if (p.damage_cooldown > 0) p.damage_cooldown--;
     if (p.no_jump_delay > 0)   p.no_jump_delay--;
+    if (p.shield_cooldown > 0) p.shield_cooldown--;
+    if (p.item_cooldown > 0)   p.item_cooldown--;
+    if (p.speed_ticks > 0)     p.speed_ticks--;
+    if (p.strength_ticks > 0)  p.strength_ticks--;
 
     // 3. KeyboardInput.tick() -> normalized Vec2(strafe, forward)
     float move_x = static_cast<float>(act.strafe);  // +1 = left (A), -1 = right (D)
@@ -173,6 +174,7 @@ MCSIM_HD void tick_player_movement(PlayerState& p, const PlayerAction& act, cons
         move_y *= inv;
     }
 
+    const bool is_using_item       = (p.use_kind != mc::USE_NONE);
     const bool has_forward_impulse = (move_y > mc::FORWARD_IMPULSE_EPS);
     const bool has_enough_food     = (!cfg.enable_natural_regen) || (p.food_level > mc::SPRINT_MIN_FOOD);
 
@@ -180,13 +182,14 @@ MCSIM_HD void tick_player_movement(PlayerState& p, const PlayerAction& act, cons
     p.is_crouching = (act.sneak != 0) ? 1 : 0;
 
     if (!p.is_sprinting) {
-        const bool can_start = has_forward_impulse && has_enough_food && !p.is_crouching;
+        const bool can_start = has_forward_impulse && has_enough_food && !p.is_crouching && !is_using_item;
         if (can_start && (act.sprint != 0)) {
             p.is_sprinting = 1;
         }
     }
     if (p.is_sprinting) {
-        const bool should_stop = !has_enough_food || !has_forward_impulse || (p.horiz_collision != 0) || p.is_crouching;
+        const bool should_stop = !has_enough_food || !has_forward_impulse || (p.horiz_collision != 0)
+                                 || p.is_crouching || is_using_item;
         if (should_stop) {
             p.is_sprinting = 0;
         }
@@ -202,10 +205,14 @@ MCSIM_HD void tick_player_movement(PlayerState& p, const PlayerAction& act, cons
             xxa *= mc::SNEAKING_SPEED_MULTIPLIER;
             zza *= mc::SNEAKING_SPEED_MULTIPLIER;
         }
+        if (is_using_item) {
+            xxa *= mc::ITEM_USE_SPEED_MULTIPLIER;
+            zza *= mc::ITEM_USE_SPEED_MULTIPLIER;
+        }
         modify_input_square(xxa, zza);
     }
 
-    // 6. LivingEntity.aiStep velocity near-zero clamping (Player uses horizontalDistanceSqr < 9e-6)
+    // 6. LivingEntity.aiStep velocity near-zero clamping
     if (p.vx * p.vx + p.vz * p.vz < static_cast<real_t>(mc::PLAYER_HORZ_VEL_STOP_SQR)) {
         p.vx = real_t(0);
         p.vz = real_t(0);
@@ -233,11 +240,11 @@ MCSIM_HD void tick_player_movement(PlayerState& p, const PlayerAction& act, cons
     }
 
     // 8. LivingEntity.travelInAir -> handleRelativeFrictionAndCalculateMovement
-    // Note: blockFriction = 0.6f onGround else 1.0f.
-    // On normal ground blocks (f = 0.6f): 0.21600002f / (0.6f^3) == 1.0f, so accel == speed.
+    // Speed II stacks multiplicatively (+40%) on ground movement speed (exact ADD_MULTIPLIED_TOTAL)
     const bool was_on_ground = (p.on_ground != 0);
     const float block_friction = was_on_ground ? mc::DEFAULT_BLOCK_FRICTION : 1.0f;
-    const float speed_attr = p.is_sprinting ? mc::SPRINT_MOVEMENT_SPEED : mc::BASE_MOVEMENT_SPEED;
+    const float speed_effect_mult = (p.speed_ticks > 0) ? (1.0f + mc::SPEED_II_MULTIPLIER) : 1.0f;
+    const float speed_attr = (p.is_sprinting ? mc::SPRINT_MOVEMENT_SPEED : mc::BASE_MOVEMENT_SPEED) * speed_effect_mult;
     const float accel = was_on_ground
         ? speed_attr
         : (p.is_sprinting ? mc::AIR_SPRINT_FLYING_SPEED : mc::AIR_FLYING_SPEED);
@@ -273,10 +280,6 @@ MCSIM_HD void resolve_entity_push(PlayerState& p0, PlayerState& p1, const SimCon
         dx *= inv * static_cast<real_t>(mc::PUSH_STRENGTH);
         dz *= inv * static_cast<real_t>(mc::PUSH_STRENGTH);
 
-        // Vanilla applies push from both p0.pushEntities() and p1.pushEntities() in the same tick!
-        // Each Entity.push(other) pushes self by (-dx, -dz) and other by (+dx, +dz),
-        // so both players evaluating pushEntities() applies 2x the single-pair impulse.
-        // We compute once per pair for symmetry:
         const real_t two = real_t(2);
         p0.vx -= dx * two;
         p0.vz -= dz * two;

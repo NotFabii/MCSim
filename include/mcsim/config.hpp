@@ -20,7 +20,7 @@ struct SimConfig {
     uint8_t auto_reset;             // 1 = automatically reset finished arenas on step()
 
     // Equipment / Kit stats (defaults = Unenchanted Diamond Sword + Full Diamond Armor)
-    float weapon_damage;            // 7.0f for Diamond Sword
+    float weapon_damage;            // 7.0f Sword, 10.0f Sharp V DiaPot
     float weapon_attack_speed;      // 1.6f for Diamond Sword
     float armor_points;             // 20.0f for Full Diamond Armor
     float armor_toughness;          // 8.0f for Full Diamond Armor
@@ -29,7 +29,7 @@ struct SimConfig {
     float attack_reach;             // 3.0f vanilla survival reach
 
     // Gameplay toggles
-    float   max_turn_deg_per_tick;  // Clamp |delta_yaw|, |delta_pitch| per tick (e.g. 45.0f or 180.0f)
+    float   max_turn_deg_per_tick;  // Clamp |delta_yaw|, |delta_pitch| per tick (e.g. 45.0f or 60.0f)
     uint8_t enable_natural_regen;   // 1 = vanilla FoodData regen + exhaustion; 0 = pure HP duel
     uint8_t enable_entity_push;     // 1 = vanilla player-player body pushing (Entity.push)
     uint8_t enable_fall_damage;     // 1 = vanilla fall damage (> 3 blocks)
@@ -41,6 +41,15 @@ struct SimConfig {
 
     // Base PRNG seed
     uint64_t seed;
+
+    // Multi-Kit Configuration (v0.5: Sword, Axe, DiaPot)
+    uint8_t kit_id;                 // 0 = Sword, 1 = Axe (MCTiers), 2 = DiaPot (MCTiers)
+    uint8_t enable_shield;          // 1 = Offhand Shield enabled (Axe kit)
+    int16_t initial_arrows;         // Shared Bow + Crossbow arrows (6 for MCTiers Axe)
+    int16_t initial_heal_pots;      // Splash Healing II count (28 for MCTiers DiaPot)
+    int16_t initial_speed_pots;     // Splash Speed II count (3 for MCTiers DiaPot)
+    int16_t initial_strength_pots;  // Splash Strength II count (3 for MCTiers DiaPot)
+    int16_t initial_food_items;     // Golden Carrots count (64 for DiaPot, 0 for Sword/Axe)
 };
 
 inline SimConfig default_sword_config() {
@@ -71,8 +80,52 @@ inline SimConfig default_sword_config() {
 
     cfg.initial_food_level     = mc::DEFAULT_FOOD_LEVEL;
     cfg.initial_saturation     = mc::DEFAULT_SATURATION;
-
     cfg.seed                   = 42ULL;
+
+    cfg.kit_id                 = mc::KIT_SWORD;
+    cfg.enable_shield          = 0;
+    cfg.initial_arrows         = 0;
+    cfg.initial_heal_pots      = 0;
+    cfg.initial_speed_pots     = 0;
+    cfg.initial_strength_pots  = 0;
+    cfg.initial_food_items     = 0;
+    return cfg;
+}
+
+// MCTiers Standard Axe PvP Kit:
+// Unenchanted Full Diamond Armor, Diamond Sword, Diamond Axe, Offhand Shield, Crossbow, Bow, 6 Arrows
+inline SimConfig default_axe_config() {
+    SimConfig cfg = default_sword_config();
+    cfg.max_ticks              = 3600; // 3 minutes @ 20 TPS
+    cfg.spawn_distance_min     = 6.0f;
+    cfg.spawn_distance_max     = 12.0f;
+    cfg.kit_id                 = mc::KIT_AXE;
+    cfg.enable_shield          = 1;
+    cfg.initial_arrows         = 6;
+    cfg.initial_food_level     = 20;
+    cfg.initial_saturation     = 5.0f;
+    cfg.initial_food_items     = 0;
+    return cfg;
+}
+
+// MCTiers Standard DiaPot PvP Kit:
+// Prot IV Diamond Armor, Sharp V Diamond Sword, 28x Splash Heal II, 3x Speed II, 3x Strength II, 64x Golden Carrots
+inline SimConfig default_diapot_config() {
+    SimConfig cfg = default_sword_config();
+    cfg.max_ticks              = 4800; // 4 minutes @ 20 TPS
+    cfg.spawn_distance_min     = 6.0f;
+    cfg.spawn_distance_max     = 12.0f;
+    cfg.weapon_damage          = mc::DIAMOND_SWORD_DAMAGE + mc::SHARPNESS_V_BONUS; // 10.0f
+    cfg.protection_epf         = mc::PROT_IV_FULL_EPF;                             // 16.0f (64% reduction)
+    cfg.kit_id                 = mc::KIT_DIAPOT;
+    cfg.enable_shield          = 0;
+    cfg.initial_arrows         = 0;
+    cfg.initial_heal_pots      = 28;
+    cfg.initial_speed_pots     = 3;
+    cfg.initial_strength_pots  = 3;
+    cfg.initial_food_items     = 64;
+    cfg.initial_food_level     = 20;
+    cfg.initial_saturation     = 14.4f;
     return cfg;
 }
 

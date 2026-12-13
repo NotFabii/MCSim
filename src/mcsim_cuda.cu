@@ -55,8 +55,8 @@ __global__ void kernel_reset(mcsim::ArenaSoA soa,
         const mcsim::PlayerState p0 = mcsim::load_player(soa, env_id, 0);
         const mcsim::PlayerState p1 = mcsim::load_player(soa, env_id, 1);
         float* base = obs_out + static_cast<size_t>(env_id) * 2 * mcsim::mc::OBS_DIM;
-        mcsim::write_player_obs(p0, p1, cfg, base);
-        mcsim::write_player_obs(p1, p0, cfg, base + mcsim::mc::OBS_DIM);
+        mcsim::write_player_obs(p0, p1, 0, nullptr, cfg, base);
+        mcsim::write_player_obs(p1, p0, 1, nullptr, cfg, base + mcsim::mc::OBS_DIM);
     }
 }
 
@@ -68,9 +68,16 @@ __global__ void kernel_extract_obs(mcsim::ArenaSoA soa,
 
     const mcsim::PlayerState p0 = mcsim::load_player(soa, env_id, 0);
     const mcsim::PlayerState p1 = mcsim::load_player(soa, env_id, 1);
+    mcsim::ProjectileState projs[mcsim::mc::MAX_PROJECTILES_PER_ARENA];
+    if (cfg.kit_id != mcsim::mc::KIT_SWORD) {
+        for (int32_t k = 0; k < mcsim::mc::MAX_PROJECTILES_PER_ARENA; ++k) {
+            projs[k] = mcsim::load_proj(soa, env_id, k);
+        }
+    }
+    const mcsim::ProjectileState* p_ptr = (cfg.kit_id != mcsim::mc::KIT_SWORD) ? projs : nullptr;
     float* base = obs_out + static_cast<size_t>(env_id) * 2 * mcsim::mc::OBS_DIM;
-    mcsim::write_player_obs(p0, p1, cfg, base);
-    mcsim::write_player_obs(p1, p0, cfg, base + mcsim::mc::OBS_DIM);
+    mcsim::write_player_obs(p0, p1, 0, p_ptr, cfg, base);
+    mcsim::write_player_obs(p1, p0, 1, p_ptr, cfg, base + mcsim::mc::OBS_DIM);
 }
 
 __device__ __forceinline__ mcsim::PlayerAction decode_action(const int8_t* disc, const float* aim, int32_t slot) {
@@ -83,7 +90,8 @@ __device__ __forceinline__ mcsim::PlayerAction decode_action(const int8_t* disc,
     out.sprint      = d[3];
     out.sneak       = d[4];
     out.attack      = d[5];
-    out.reserved    = d[6];
+    out.use_item    = d[6];
+    out.item_slot   = d[7];
     out.delta_yaw   = a[0];
     out.delta_pitch = a[1];
     return out;
@@ -140,6 +148,19 @@ __global__ void kernel_pack_states(mcsim::ArenaSoA soa,
         o.is_sprinting    = s.is_sprinting;
         o.is_crouching    = s.is_crouching;
         o.horiz_collision = s.horiz_collision;
+        o.selected_slot   = s.selected_slot;
+        o.use_kind        = s.use_kind;
+        o.crossbow_loaded = s.crossbow_loaded;
+        o.item_cooldown   = s.item_cooldown;
+        o.use_ticks       = s.use_ticks;
+        o.shield_cooldown = s.shield_cooldown;
+        o.arrows          = s.arrows;
+        o.heal_pots       = s.heal_pots;
+        o.speed_pots      = s.speed_pots;
+        o.strength_pots   = s.strength_pots;
+        o.food_items      = s.food_items;
+        o.speed_ticks     = s.speed_ticks;
+        o.strength_ticks  = s.strength_ticks;
     }
     if (ticks_out) {
         ticks_out[env_id] = soa.tick_count[env_id];
@@ -178,12 +199,45 @@ __global__ void kernel_unpack_states(mcsim::ArenaSoA soa,
         s.is_sprinting    = in.is_sprinting;
         s.is_crouching    = in.is_crouching;
         s.horiz_collision = in.horiz_collision;
+        s.selected_slot   = in.selected_slot;
+        s.use_kind        = in.use_kind;
+        s.crossbow_loaded = in.crossbow_loaded;
+        s.item_cooldown   = in.item_cooldown;
+        s.use_ticks       = in.use_ticks;
+        s.shield_cooldown = in.shield_cooldown;
+        s.arrows          = in.arrows;
+        s.heal_pots       = in.heal_pots;
+        s.speed_pots      = in.speed_pots;
+        s.strength_pots   = in.strength_pots;
+        s.food_items      = in.food_items;
+        s.speed_ticks     = in.speed_ticks;
+        s.strength_ticks  = in.strength_ticks;
         mcsim::store_player(soa, env_id, p, s);
     }
     if (ticks_in) {
         soa.tick_count[env_id] = ticks_in[env_id];
     }
     soa.done_state[env_id] = mcsim::mc::DONE_RUNNING;
+}
+
+__global__ void kernel_pack_projectiles(mcsim::ArenaSoA soa, MCSimProjectileC* proj_out) {
+    const int32_t env_id = blockIdx.x * blockDim.x + threadIdx.x;
+    if (env_id >= soa.num_envs) return;
+
+    for (int32_t k = 0; k < mcsim::mc::MAX_PROJECTILES_PER_ARENA; ++k) {
+        const mcsim::ProjectileState pr = mcsim::load_proj(soa, env_id, k);
+        MCSimProjectileC& o = proj_out[env_id * mcsim::mc::MAX_PROJECTILES_PER_ARENA + k];
+        o.x       = static_cast<float>(pr.x);
+        o.y       = static_cast<float>(pr.y);
+        o.z       = static_cast<float>(pr.z);
+        o.vx      = static_cast<float>(pr.vx);
+        o.vy      = static_cast<float>(pr.vy);
+        o.vz      = static_cast<float>(pr.vz);
+        o.owner   = pr.owner;
+        o.kind    = pr.kind;
+        o.is_crit = pr.is_crit;
+        o.age     = pr.age;
+    }
 }
 
 template <typename T>
@@ -209,6 +263,7 @@ struct MCSimHandle {
     uint8_t*           d_hit_flags = nullptr;
     uint8_t*           d_dones     = nullptr;
     MCSimPlayerStateC* d_states    = nullptr;
+    MCSimProjectileC*  d_projs     = nullptr;
     int32_t*           d_ticks     = nullptr;
 };
 
@@ -217,10 +272,23 @@ extern "C" {
 int32_t mcsim_obs_dim(void)             { return mcsim::mc::OBS_DIM; }
 int32_t mcsim_discrete_action_dim(void) { return mcsim::mc::DISCRETE_ACTION_DIM; }
 int32_t mcsim_aim_action_dim(void)      { return mcsim::mc::AIM_ACTION_DIM; }
+int32_t mcsim_max_projectiles(void)     { return mcsim::mc::MAX_PROJECTILES_PER_ARENA; }
 
 void mcsim_default_config(MCSimConfigC* out_cfg) {
     if (!out_cfg) return;
     mcsim::SimConfig cfg = mcsim::default_sword_config();
+    std::memcpy(out_cfg, &cfg, sizeof(cfg));
+}
+
+void mcsim_axe_config(MCSimConfigC* out_cfg) {
+    if (!out_cfg) return;
+    mcsim::SimConfig cfg = mcsim::default_axe_config();
+    std::memcpy(out_cfg, &cfg, sizeof(cfg));
+}
+
+void mcsim_diapot_config(MCSimConfigC* out_cfg) {
+    if (!out_cfg) return;
+    mcsim::SimConfig cfg = mcsim::default_diapot_config();
     std::memcpy(out_cfg, &cfg, sizeof(cfg));
 }
 
@@ -240,8 +308,9 @@ MCSimHandle* mcsim_create(int32_t num_envs, const MCSimConfigC* cfg, int32_t dev
         return nullptr;
     }
 
-    const size_t np = static_cast<size_t>(num_envs) * 2;
     const size_t ne = static_cast<size_t>(num_envs);
+    const size_t np = ne * 2;
+    const size_t npr = ne * mcsim::mc::MAX_PROJECTILES_PER_ARENA;
 
     bool ok = true;
     ok = ok && alloc_dev(h->soa.x, np);
@@ -267,6 +336,32 @@ MCSimHandle* mcsim_create(int32_t num_envs, const MCSimConfigC* cfg, int32_t dev
     ok = ok && alloc_dev(h->soa.is_sprinting, np);
     ok = ok && alloc_dev(h->soa.is_crouching, np);
     ok = ok && alloc_dev(h->soa.horiz_collision, np);
+
+    ok = ok && alloc_dev(h->soa.selected_slot, np);
+    ok = ok && alloc_dev(h->soa.use_kind, np);
+    ok = ok && alloc_dev(h->soa.crossbow_loaded, np);
+    ok = ok && alloc_dev(h->soa.item_cooldown, np);
+    ok = ok && alloc_dev(h->soa.use_ticks, np);
+    ok = ok && alloc_dev(h->soa.shield_cooldown, np);
+    ok = ok && alloc_dev(h->soa.arrows, np);
+    ok = ok && alloc_dev(h->soa.heal_pots, np);
+    ok = ok && alloc_dev(h->soa.speed_pots, np);
+    ok = ok && alloc_dev(h->soa.strength_pots, np);
+    ok = ok && alloc_dev(h->soa.food_items, np);
+    ok = ok && alloc_dev(h->soa.speed_ticks, np);
+    ok = ok && alloc_dev(h->soa.strength_ticks, np);
+
+    ok = ok && alloc_dev(h->soa.proj_x, npr);
+    ok = ok && alloc_dev(h->soa.proj_y, npr);
+    ok = ok && alloc_dev(h->soa.proj_z, npr);
+    ok = ok && alloc_dev(h->soa.proj_vx, npr);
+    ok = ok && alloc_dev(h->soa.proj_vy, npr);
+    ok = ok && alloc_dev(h->soa.proj_vz, npr);
+    ok = ok && alloc_dev(h->soa.proj_owner, npr);
+    ok = ok && alloc_dev(h->soa.proj_kind, npr);
+    ok = ok && alloc_dev(h->soa.proj_is_crit, npr);
+    ok = ok && alloc_dev(h->soa.proj_age, npr);
+
     ok = ok && alloc_dev(h->soa.tick_count, ne);
     ok = ok && alloc_dev(h->soa.rng_state, ne);
     ok = ok && alloc_dev(h->soa.done_state, ne);
@@ -276,7 +371,6 @@ MCSimHandle* mcsim_create(int32_t num_envs, const MCSimConfigC* cfg, int32_t dev
         return nullptr;
     }
 
-    // Initialize RNG & initial reset on GPU
     kernel_init_rng<<<grid_for(num_envs), BLOCK_SIZE, 0, h->stream>>>(
         h->soa.rng_state, num_envs, h->cfg.seed);
     kernel_reset<<<grid_for(num_envs), BLOCK_SIZE, 0, h->stream>>>(
@@ -293,41 +387,31 @@ void mcsim_destroy(MCSimHandle* h) {
     if (!h) return;
     cudaSetDevice(h->device_id);
 
-    cudaFree(h->soa.x);
-    cudaFree(h->soa.y);
-    cudaFree(h->soa.z);
-    cudaFree(h->soa.vx);
-    cudaFree(h->soa.vy);
-    cudaFree(h->soa.vz);
-    cudaFree(h->soa.yaw);
-    cudaFree(h->soa.pitch);
-    cudaFree(h->soa.health);
-    cudaFree(h->soa.fall_distance);
-    cudaFree(h->soa.last_hurt);
-    cudaFree(h->soa.saturation);
-    cudaFree(h->soa.exhaustion);
-    cudaFree(h->soa.attack_ticker);
-    cudaFree(h->soa.hurt_time);
-    cudaFree(h->soa.damage_cooldown);
-    cudaFree(h->soa.no_jump_delay);
-    cudaFree(h->soa.food_level);
-    cudaFree(h->soa.food_tick_timer);
-    cudaFree(h->soa.on_ground);
-    cudaFree(h->soa.is_sprinting);
-    cudaFree(h->soa.is_crouching);
-    cudaFree(h->soa.horiz_collision);
-    cudaFree(h->soa.tick_count);
-    cudaFree(h->soa.rng_state);
-    cudaFree(h->soa.done_state);
+    cudaFree(h->soa.x);               cudaFree(h->soa.y);               cudaFree(h->soa.z);
+    cudaFree(h->soa.vx);              cudaFree(h->soa.vy);              cudaFree(h->soa.vz);
+    cudaFree(h->soa.yaw);             cudaFree(h->soa.pitch);           cudaFree(h->soa.health);
+    cudaFree(h->soa.fall_distance);   cudaFree(h->soa.last_hurt);       cudaFree(h->soa.saturation);
+    cudaFree(h->soa.exhaustion);      cudaFree(h->soa.attack_ticker);   cudaFree(h->soa.hurt_time);
+    cudaFree(h->soa.damage_cooldown); cudaFree(h->soa.no_jump_delay);   cudaFree(h->soa.food_level);
+    cudaFree(h->soa.food_tick_timer); cudaFree(h->soa.on_ground);       cudaFree(h->soa.is_sprinting);
+    cudaFree(h->soa.is_crouching);    cudaFree(h->soa.horiz_collision);
 
-    cudaFree(h->d_act_disc);
-    cudaFree(h->d_act_aim);
-    cudaFree(h->d_obs);
-    cudaFree(h->d_dmg_dealt);
-    cudaFree(h->d_dmg_taken);
-    cudaFree(h->d_hit_flags);
-    cudaFree(h->d_dones);
-    cudaFree(h->d_states);
+    cudaFree(h->soa.selected_slot);   cudaFree(h->soa.use_kind);        cudaFree(h->soa.crossbow_loaded);
+    cudaFree(h->soa.item_cooldown);   cudaFree(h->soa.use_ticks);       cudaFree(h->soa.shield_cooldown);
+    cudaFree(h->soa.arrows);          cudaFree(h->soa.heal_pots);       cudaFree(h->soa.speed_pots);
+    cudaFree(h->soa.strength_pots);   cudaFree(h->soa.food_items);      cudaFree(h->soa.speed_ticks);
+    cudaFree(h->soa.strength_ticks);
+
+    cudaFree(h->soa.proj_x);          cudaFree(h->soa.proj_y);          cudaFree(h->soa.proj_z);
+    cudaFree(h->soa.proj_vx);         cudaFree(h->soa.proj_vy);         cudaFree(h->soa.proj_vz);
+    cudaFree(h->soa.proj_owner);      cudaFree(h->soa.proj_kind);       cudaFree(h->soa.proj_is_crit);
+    cudaFree(h->soa.proj_age);
+
+    cudaFree(h->soa.tick_count);      cudaFree(h->soa.rng_state);       cudaFree(h->soa.done_state);
+
+    cudaFree(h->d_act_disc);          cudaFree(h->d_act_aim);           cudaFree(h->d_obs);
+    cudaFree(h->d_dmg_dealt);         cudaFree(h->d_dmg_taken);         cudaFree(h->d_hit_flags);
+    cudaFree(h->d_dones);             cudaFree(h->d_states);            cudaFree(h->d_projs);
     cudaFree(h->d_ticks);
 
     if (h->stream && h->owns_stream) cudaStreamDestroy(h->stream);
@@ -496,6 +580,19 @@ int32_t mcsim_set_states_host(MCSimHandle* h, const MCSimPlayerStateC* states_ho
 
     kernel_unpack_states<<<grid_for(h->soa.num_envs), BLOCK_SIZE, 0, h->stream>>>(
         h->soa, h->d_states, ticks_host ? h->d_ticks : nullptr);
+    return (cudaStreamSynchronize(h->stream) == cudaSuccess) ? 0 : -5;
+}
+
+int32_t mcsim_get_projectiles_host(MCSimHandle* h, MCSimProjectileC* proj_host) {
+    if (!h || !proj_host) return -1;
+    cudaSetDevice(h->device_id);
+    const size_t npr = static_cast<size_t>(h->soa.num_envs) * mcsim::mc::MAX_PROJECTILES_PER_ARENA;
+    if (!h->d_projs && !alloc_dev(h->d_projs, npr)) return -3;
+
+    kernel_pack_projectiles<<<grid_for(h->soa.num_envs), BLOCK_SIZE, 0, h->stream>>>(
+        h->soa, h->d_projs);
+    cudaMemcpyAsync(proj_host, h->d_projs, npr * sizeof(MCSimProjectileC),
+                    cudaMemcpyDeviceToHost, h->stream);
     return (cudaStreamSynchronize(h->stream) == cudaSuccess) ? 0 : -5;
 }
 

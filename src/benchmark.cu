@@ -22,6 +22,7 @@ __global__ void kernel_fill_actions(int8_t* disc, float* aim, int32_t num_envs, 
     d[4] = 0;                                    // Sneak
     d[5] = static_cast<int8_t>((step % 13) == 0 ? 1 : 0); // Timed sword swings
     d[6] = 0;
+    d[7] = -1;
 
     a[0] = static_cast<float>((int32_t)((h >> 8) & 31u) - 16) * 0.25f;
     a[1] = 0.0f;

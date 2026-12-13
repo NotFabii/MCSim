@@ -16,7 +16,7 @@
 extern "C" {
 #endif
 
-// Opaque handle to a GPU-resident vectorized Minecraft Sword PvP simulator.
+// Opaque handle to a GPU-resident vectorized Minecraft PvP simulator (Sword, Axe, DiaPot).
 typedef struct MCSimHandle MCSimHandle;
 
 // ABI-identical mirror of mcsim::SimConfig
@@ -44,9 +44,16 @@ typedef struct MCSimConfigC {
     int32_t  initial_food_level;
     float    initial_saturation;
     uint64_t seed;
+    uint8_t  kit_id;
+    uint8_t  enable_shield;
+    int16_t  initial_arrows;
+    int16_t  initial_heal_pots;
+    int16_t  initial_speed_pots;
+    int16_t  initial_strength_pots;
+    int16_t  initial_food_items;
 } MCSimConfigC;
 
-// Raw player state snapshot for inspection / custom obs / set_state (matches mcsim::PlayerState with float coords)
+// Raw player state snapshot for inspection / visualizers / set_state
 typedef struct MCSimPlayerStateC {
     float   x, y, z;
     float   vx, vy, vz;
@@ -66,33 +73,51 @@ typedef struct MCSimPlayerStateC {
     uint8_t is_sprinting;
     uint8_t is_crouching;
     uint8_t horiz_collision;
+    uint8_t selected_slot;
+    uint8_t use_kind;
+    uint8_t crossbow_loaded;
+    uint8_t item_cooldown;
+    int16_t use_ticks;
+    int16_t shield_cooldown;
+    int16_t arrows;
+    int16_t heal_pots;
+    int16_t speed_pots;
+    int16_t strength_pots;
+    int16_t food_items;
+    int16_t speed_ticks;
+    int16_t strength_ticks;
 } MCSimPlayerStateC;
+
+// Active projectile snapshot for visualizers & inspection
+typedef struct MCSimProjectileC {
+    float   x, y, z;
+    float   vx, vy, vz;
+    uint8_t owner;
+    uint8_t kind;
+    uint8_t is_crit;
+    int16_t age;
+} MCSimProjectileC;
 
 // Query compile-time dimensions
 MCSIM_API int32_t mcsim_obs_dim(void);
 MCSIM_API int32_t mcsim_discrete_action_dim(void);
 MCSIM_API int32_t mcsim_aim_action_dim(void);
+MCSIM_API int32_t mcsim_max_projectiles(void);
 
-// Fill `out_cfg` with exact Minecraft 26.4 Diamond Sword + Diamond Armor defaults
+// Fill `out_cfg` with exact Minecraft 26.4 kit presets
 MCSIM_API void mcsim_default_config(MCSimConfigC* out_cfg);
+MCSIM_API void mcsim_axe_config(MCSimConfigC* out_cfg);
+MCSIM_API void mcsim_diapot_config(MCSimConfigC* out_cfg);
 
 // Lifecycle
 MCSIM_API MCSimHandle* mcsim_create(int32_t num_envs, const MCSimConfigC* cfg, int32_t device_id);
 MCSIM_API void         mcsim_destroy(MCSimHandle* handle);
 
 // Reset all arenas (or selected arenas where mask_gpu[i] != 0 if mask_gpu != NULL)
-// obs_gpu: optional device pointer float[num_envs * 2 * OBS_DIM]
 MCSIM_API int32_t mcsim_reset_gpu(MCSimHandle* handle, const uint8_t* mask_gpu, float* obs_gpu);
 MCSIM_API int32_t mcsim_reset_host(MCSimHandle* handle, float* obs_host);
 
 // Zero-copy GPU step (all pointers reside in CUDA device memory)
-// actions_discrete_gpu: int8[num_envs * 2 * 7]
-// actions_aim_gpu:      float[num_envs * 2 * 2]
-// obs_gpu:              float[num_envs * 2 * 44]  (optional, NULL to skip)
-// dmg_dealt_gpu:        float[num_envs * 2]       (optional)
-// dmg_taken_gpu:        float[num_envs * 2]       (optional)
-// hit_flags_gpu:        uint8[num_envs * 2]       (optional)
-// dones_gpu:            uint8[num_envs]           (optional)
 MCSIM_API int32_t mcsim_step_gpu(MCSimHandle*  handle,
                                  const int8_t* actions_discrete_gpu,
                                  const float*  actions_aim_gpu,
@@ -102,7 +127,7 @@ MCSIM_API int32_t mcsim_step_gpu(MCSimHandle*  handle,
                                  uint8_t*      hit_flags_gpu,
                                  uint8_t*      dones_gpu);
 
-// Convenience host-memory step (copies actions H2D, runs GPU kernel, copies outputs D2H)
+// Convenience host-memory step
 MCSIM_API int32_t mcsim_step_host(MCSimHandle*  handle,
                                   const int8_t* actions_discrete_host,
                                   const float*  actions_aim_host,
@@ -116,16 +141,15 @@ MCSIM_API int32_t mcsim_step_host(MCSimHandle*  handle,
 MCSIM_API int32_t mcsim_get_obs_gpu(MCSimHandle* handle, float* obs_gpu);
 MCSIM_API int32_t mcsim_get_obs_host(MCSimHandle* handle, float* obs_host);
 
-// State inspection & mutation (for StateMutators, visualizers, replays, debugging)
-// states_host: MCSimPlayerStateC[num_envs * 2] (ordered [env * 2 + player])
+// State & projectile inspection (for visualizers, replays, debugging)
 MCSIM_API int32_t mcsim_get_states_host(MCSimHandle* handle, MCSimPlayerStateC* states_host, int32_t* ticks_host);
 MCSIM_API int32_t mcsim_set_states_host(MCSimHandle* handle, const MCSimPlayerStateC* states_host, const int32_t* ticks_host);
+MCSIM_API int32_t mcsim_get_projectiles_host(MCSimHandle* handle, MCSimProjectileC* proj_host);
 
 // Synchronize CUDA stream
 MCSIM_API int32_t mcsim_sync(MCSimHandle* handle);
 
 // Bind simulator execution to an external CUDA stream (e.g. PyTorch's current_stream().cuda_stream)
-// for zero-host-sync interoperability. Pass NULL to revert to an internal owned stream.
 MCSIM_API int32_t mcsim_set_stream(MCSimHandle* handle, void* cuda_stream);
 
 #ifdef __cplusplus

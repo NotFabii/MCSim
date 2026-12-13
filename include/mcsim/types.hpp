@@ -12,8 +12,9 @@ struct PlayerAction {
     int8_t jump;        // 0 or 1
     int8_t sprint;      // 0 or 1
     int8_t sneak;       // 0 or 1
-    int8_t attack;      // 0 or 1
-    int8_t reserved;    // Reserved for future items/shield/hotbar
+    int8_t attack;      // 0 or 1 (left-click)
+    int8_t use_item;    // 0 or 1 (right-click: Shield / Bow / Crossbow / Throw Potion / Eat)
+    int8_t item_slot;   // -1 = keep slot, 0..4 = select hotbar slot
     float  delta_yaw;   // Degrees added to yaw (clamped by config)
     float  delta_pitch; // Degrees added to pitch (clamped to [-90, 90])
 };
@@ -40,6 +41,31 @@ struct PlayerState {
     uint8_t  is_sprinting;
     uint8_t  is_crouching;
     uint8_t  horiz_collision;
+
+    // Multi-kit item, shield, ammo, potion & status-effect state
+    uint8_t  selected_slot;        // 0=Sword, Axe:1=Axe,2=Crossbow,3=Bow | DiaPot:1=Heal,2=Speed,3=Str,4=Food
+    uint8_t  use_kind;             // mc::USE_NONE / USE_SHIELD / USE_BOW / USE_CROSSBOW / USE_EAT
+    uint8_t  crossbow_loaded;      // 1 = Crossbow currently holds a charged arrow
+    uint8_t  item_cooldown;        // Brief cooldown after throwing potion / firing crossbow
+    int16_t  use_ticks;            // Ticks spent holding use_item (shield>=5, bow 20, xbow 25, eat 32)
+    int16_t  shield_cooldown;      // Remaining ticks shield is disabled by Axe (0..100)
+    int16_t  arrows;               // Remaining arrows (shared between Bow & Crossbow)
+    int16_t  heal_pots;            // Remaining Splash Healing II potions
+    int16_t  speed_pots;           // Remaining Splash Speed II potions
+    int16_t  strength_pots;        // Remaining Splash Strength II potions
+    int16_t  food_items;           // Remaining Golden Carrots
+    int16_t  speed_ticks;          // Remaining Speed II effect duration (ticks)
+    int16_t  strength_ticks;       // Remaining Strength II effect duration (ticks)
+};
+
+// Active flying projectile (Arrow or Splash Potion)
+struct ProjectileState {
+    real_t  x, y, z;
+    real_t  vx, vy, vz;
+    uint8_t owner;                 // 0 or 1
+    uint8_t kind;                  // mc::PROJ_NONE / PROJ_ARROW / PROJ_SPLASH_*
+    uint8_t is_crit;               // 1 for full-draw bow or crossbow arrow
+    int16_t age;
 };
 
 // Per-step combat/outcome telemetry emitted for each player on GPU.
@@ -51,7 +77,7 @@ struct StepEvent {
 
 // GPU-resident Structure-of-Arrays (SoA) for `num_envs` parallel 1v1 arenas.
 // Indexing: player p in {0, 1} of arena e in [0, num_envs) is at index `p * num_envs + e`.
-// This guarantees 100% stride-1 warp-coalesced global memory transactions!
+// Projectile k in [0, MAX_PROJECTILES_PER_ARENA) is at index `k * num_envs + e`.
 struct ArenaSoA {
     int32_t num_envs;
 
@@ -80,13 +106,39 @@ struct ArenaSoA {
     uint8_t*  is_crouching;
     uint8_t*  horiz_collision;
 
+    // Multi-kit per-player arrays (length = 2 * num_envs)
+    uint8_t*  selected_slot;
+    uint8_t*  use_kind;
+    uint8_t*  crossbow_loaded;
+    uint8_t*  item_cooldown;
+    int16_t*  use_ticks;
+    int16_t*  shield_cooldown;
+    int16_t*  arrows;
+    int16_t*  heal_pots;
+    int16_t*  speed_pots;
+    int16_t*  strength_pots;
+    int16_t*  food_items;
+    int16_t*  speed_ticks;
+    int16_t*  strength_ticks;
+
+    // Projectile pool arrays (length = MAX_PROJECTILES_PER_ARENA * num_envs)
+    real_t*   proj_x;
+    real_t*   proj_y;
+    real_t*   proj_z;
+    real_t*   proj_vx;
+    real_t*   proj_vy;
+    real_t*   proj_vz;
+    uint8_t*  proj_owner;
+    uint8_t*  proj_kind;
+    uint8_t*  proj_is_crit;
+    int16_t*  proj_age;
+
     // Per-arena arrays (length = num_envs)
     int32_t*  tick_count;
     uint64_t* rng_state;
     uint8_t*  done_state;
 };
 
-// Helper device/host load & store between coalesced SoA and fast local registers.
 #ifdef __CUDACC__
 #define MCSIM_HD __host__ __device__ __forceinline__
 #else
@@ -119,6 +171,19 @@ MCSIM_HD PlayerState load_player(const ArenaSoA& soa, int32_t env_id, int32_t p)
     s.is_sprinting    = soa.is_sprinting[idx];
     s.is_crouching    = soa.is_crouching[idx];
     s.horiz_collision = soa.horiz_collision[idx];
+    s.selected_slot   = soa.selected_slot[idx];
+    s.use_kind        = soa.use_kind[idx];
+    s.crossbow_loaded = soa.crossbow_loaded[idx];
+    s.item_cooldown   = soa.item_cooldown[idx];
+    s.use_ticks       = soa.use_ticks[idx];
+    s.shield_cooldown = soa.shield_cooldown[idx];
+    s.arrows          = soa.arrows[idx];
+    s.heal_pots       = soa.heal_pots[idx];
+    s.speed_pots      = soa.speed_pots[idx];
+    s.strength_pots   = soa.strength_pots[idx];
+    s.food_items      = soa.food_items[idx];
+    s.speed_ticks     = soa.speed_ticks[idx];
+    s.strength_ticks  = soa.strength_ticks[idx];
     return s;
 }
 
@@ -147,6 +212,49 @@ MCSIM_HD void store_player(ArenaSoA& soa, int32_t env_id, int32_t p, const Playe
     soa.is_sprinting[idx]    = s.is_sprinting;
     soa.is_crouching[idx]    = s.is_crouching;
     soa.horiz_collision[idx] = s.horiz_collision;
+    soa.selected_slot[idx]   = s.selected_slot;
+    soa.use_kind[idx]        = s.use_kind;
+    soa.crossbow_loaded[idx] = s.crossbow_loaded;
+    soa.item_cooldown[idx]   = s.item_cooldown;
+    soa.use_ticks[idx]       = s.use_ticks;
+    soa.shield_cooldown[idx] = s.shield_cooldown;
+    soa.arrows[idx]          = s.arrows;
+    soa.heal_pots[idx]       = s.heal_pots;
+    soa.speed_pots[idx]      = s.speed_pots;
+    soa.strength_pots[idx]   = s.strength_pots;
+    soa.food_items[idx]      = s.food_items;
+    soa.speed_ticks[idx]     = s.speed_ticks;
+    soa.strength_ticks[idx]  = s.strength_ticks;
+}
+
+MCSIM_HD ProjectileState load_proj(const ArenaSoA& soa, int32_t env_id, int32_t k) {
+    const int32_t idx = k * soa.num_envs + env_id;
+    ProjectileState pr;
+    pr.x       = soa.proj_x[idx];
+    pr.y       = soa.proj_y[idx];
+    pr.z       = soa.proj_z[idx];
+    pr.vx      = soa.proj_vx[idx];
+    pr.vy      = soa.proj_vy[idx];
+    pr.vz      = soa.proj_vz[idx];
+    pr.owner   = soa.proj_owner[idx];
+    pr.kind    = soa.proj_kind[idx];
+    pr.is_crit = soa.proj_is_crit[idx];
+    pr.age     = soa.proj_age[idx];
+    return pr;
+}
+
+MCSIM_HD void store_proj(ArenaSoA& soa, int32_t env_id, int32_t k, const ProjectileState& pr) {
+    const int32_t idx = k * soa.num_envs + env_id;
+    soa.proj_x[idx]       = pr.x;
+    soa.proj_y[idx]       = pr.y;
+    soa.proj_z[idx]       = pr.z;
+    soa.proj_vx[idx]      = pr.vx;
+    soa.proj_vy[idx]      = pr.vy;
+    soa.proj_vz[idx]      = pr.vz;
+    soa.proj_owner[idx]   = pr.owner;
+    soa.proj_kind[idx]    = pr.kind;
+    soa.proj_is_crit[idx] = pr.is_crit;
+    soa.proj_age[idx]     = pr.age;
 }
 
 } // namespace mcsim

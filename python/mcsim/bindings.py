@@ -5,6 +5,25 @@ import os
 from pathlib import Path
 from typing import Optional
 
+# Kit IDs (mirrors mcsim/constants.hpp)
+KIT_SWORD  = 0
+KIT_AXE    = 1
+KIT_DIAPOT = 2
+
+# Active Item-Use Modes
+USE_NONE     = 0
+USE_SHIELD   = 1
+USE_BOW      = 2
+USE_CROSSBOW = 3
+USE_EAT      = 4
+
+# Projectile Kinds
+PROJ_NONE            = 0
+PROJ_ARROW           = 1
+PROJ_SPLASH_HEAL2    = 2
+PROJ_SPLASH_SPEED2   = 3
+PROJ_SPLASH_STRENGTH2 = 4
+
 # Event flag bitmasks (mirrors mcsim/constants.hpp)
 FLAG_SWUNG           = 1 << 0
 FLAG_LANDED_HIT      = 1 << 1
@@ -13,6 +32,7 @@ FLAG_WAS_SPRINT_KB   = 1 << 3
 FLAG_BLOCKED_IFRAMES = 1 << 4
 FLAG_KILLED_OPPONENT = 1 << 5
 FLAG_DIED            = 1 << 6
+FLAG_SPECIAL_EVENT   = 1 << 7
 
 DONE_RUNNING         = 0
 DONE_TERMINATED      = 1
@@ -20,7 +40,7 @@ DONE_TRUNCATED       = 2
 
 
 class SimConfig(ctypes.Structure):
-    """C-ABI mirror of MCSimConfigC (Minecraft 26.4 Sword PvP defaults)."""
+    """C-ABI mirror of MCSimConfigC (Sword, Axe, and DiaPot presets)."""
 
     _fields_ = [
         ("arena_half_x",           ctypes.c_float),
@@ -46,6 +66,13 @@ class SimConfig(ctypes.Structure):
         ("initial_food_level",     ctypes.c_int32),
         ("initial_saturation",     ctypes.c_float),
         ("seed",                   ctypes.c_uint64),
+        ("kit_id",                 ctypes.c_uint8),
+        ("enable_shield",          ctypes.c_uint8),
+        ("initial_arrows",         ctypes.c_int16),
+        ("initial_heal_pots",      ctypes.c_int16),
+        ("initial_speed_pots",     ctypes.c_int16),
+        ("initial_strength_pots",  ctypes.c_int16),
+        ("initial_food_items",     ctypes.c_int16),
     ]
 
     @classmethod
@@ -53,6 +80,20 @@ class SimConfig(ctypes.Structure):
         lib = load_library()
         cfg = cls()
         lib.mcsim_default_config(ctypes.byref(cfg))
+        return cfg
+
+    @classmethod
+    def default_axe(cls) -> "SimConfig":
+        lib = load_library()
+        cfg = cls()
+        lib.mcsim_axe_config(ctypes.byref(cfg))
+        return cfg
+
+    @classmethod
+    def default_diapot(cls) -> "SimConfig":
+        lib = load_library()
+        cfg = cls()
+        lib.mcsim_diapot_config(ctypes.byref(cfg))
         return cfg
 
 
@@ -83,6 +124,36 @@ class PlayerState(ctypes.Structure):
         ("is_sprinting",    ctypes.c_uint8),
         ("is_crouching",    ctypes.c_uint8),
         ("horiz_collision", ctypes.c_uint8),
+        ("selected_slot",   ctypes.c_uint8),
+        ("use_kind",        ctypes.c_uint8),
+        ("crossbow_loaded", ctypes.c_uint8),
+        ("item_cooldown",   ctypes.c_uint8),
+        ("use_ticks",       ctypes.c_int16),
+        ("shield_cooldown", ctypes.c_int16),
+        ("arrows",          ctypes.c_int16),
+        ("heal_pots",       ctypes.c_int16),
+        ("speed_pots",      ctypes.c_int16),
+        ("strength_pots",   ctypes.c_int16),
+        ("food_items",      ctypes.c_int16),
+        ("speed_ticks",     ctypes.c_int16),
+        ("strength_ticks",  ctypes.c_int16),
+    ]
+
+
+class ProjectileState(ctypes.Structure):
+    """C-ABI mirror of MCSimProjectileC."""
+
+    _fields_ = [
+        ("x",       ctypes.c_float),
+        ("y",       ctypes.c_float),
+        ("z",       ctypes.c_float),
+        ("vx",      ctypes.c_float),
+        ("vy",      ctypes.c_float),
+        ("vz",      ctypes.c_float),
+        ("owner",   ctypes.c_uint8),
+        ("kind",    ctypes.c_uint8),
+        ("is_crit", ctypes.c_uint8),
+        ("age",     ctypes.c_int16),
     ]
 
 
@@ -117,7 +188,6 @@ def load_library() -> ctypes.CDLL:
     if _LIB_CACHE is not None:
         return _LIB_CACHE
 
-    # On Windows, ensure CUDA bin directory is searchable for cudart64_*.dll
     if os.name == "nt":
         for cuda_root in (
             os.environ.get("CUDA_PATH"),
@@ -146,8 +216,15 @@ def load_library() -> ctypes.CDLL:
     lib.mcsim_aim_action_dim.argtypes = []
     lib.mcsim_aim_action_dim.restype  = c_int32
 
+    lib.mcsim_max_projectiles.argtypes = []
+    lib.mcsim_max_projectiles.restype  = c_int32
+
     lib.mcsim_default_config.argtypes = [ctypes.POINTER(SimConfig)]
     lib.mcsim_default_config.restype  = None
+    lib.mcsim_axe_config.argtypes     = [ctypes.POINTER(SimConfig)]
+    lib.mcsim_axe_config.restype      = None
+    lib.mcsim_diapot_config.argtypes  = [ctypes.POINTER(SimConfig)]
+    lib.mcsim_diapot_config.restype   = None
 
     lib.mcsim_create.argtypes = [c_int32, ctypes.POINTER(SimConfig), c_int32]
     lib.mcsim_create.restype  = c_void_p
@@ -180,6 +257,9 @@ def load_library() -> ctypes.CDLL:
     lib.mcsim_get_states_host.restype  = c_int32
     lib.mcsim_set_states_host.argtypes = [c_void_p, ctypes.POINTER(PlayerState), c_void_p]
     lib.mcsim_set_states_host.restype  = c_int32
+
+    lib.mcsim_get_projectiles_host.argtypes = [c_void_p, ctypes.POINTER(ProjectileState)]
+    lib.mcsim_get_projectiles_host.restype  = c_int32
 
     lib.mcsim_sync.argtypes = [c_void_p]
     lib.mcsim_sync.restype  = c_int32

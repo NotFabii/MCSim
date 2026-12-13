@@ -9,7 +9,7 @@ try:
 except ImportError:
     np = None  # type: ignore[assignment]
 
-from .bindings import PlayerState, SimConfig, load_library
+from .bindings import PlayerState, ProjectileState, SimConfig, load_library
 
 
 @dataclass
@@ -45,6 +45,7 @@ class MCSim:
         self.obs_dim = int(self._lib.mcsim_obs_dim())
         self.discrete_action_dim = int(self._lib.mcsim_discrete_action_dim())
         self.aim_action_dim = int(self._lib.mcsim_aim_action_dim())
+        self.max_projectiles = int(self._lib.mcsim_max_projectiles())
 
         self._handle = self._lib.mcsim_create(
             self.num_envs, ctypes.byref(self.config), self.device_id
@@ -196,3 +197,11 @@ class MCSim:
         rc = self._lib.mcsim_set_states_host(self._handle, states, ticks_ptr)
         if rc != 0:
             raise RuntimeError(f"mcsim_set_states_host failed with code {rc}")
+
+    def get_projectiles(self) -> Any:
+        arr_type = ProjectileState * (self.num_envs * self.max_projectiles)
+        projs = arr_type()
+        rc = self._lib.mcsim_get_projectiles_host(self._handle, projs)
+        if rc != 0:
+            raise RuntimeError(f"mcsim_get_projectiles_host failed with code {rc}")
+        return projs

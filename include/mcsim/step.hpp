@@ -11,7 +11,7 @@
 namespace mcsim {
 
 // ============================================================================
-// Arena Reset, Full 1-Tick Step, and Symmetric Egocentric Observation Builder
+// Arena Reset, Full 1-Tick Step, and Symmetric 76-dim Egocentric Observation
 // ============================================================================
 
 MCSIM_HD void reset_arena_impl(ArenaSoA& soa, int32_t env_id, const SimConfig& cfg) {
@@ -21,15 +21,12 @@ MCSIM_HD void reset_arena_impl(ArenaSoA& soa, int32_t env_id, const SimConfig& c
     const float angle = rng_range(rng, 0.0f, 2.0f * mc::PI_F);
     const float half_d = 0.5f * dist;
 
-    // Keep spawns safely inside arena walls
     const float max_r = min_f(cfg.arena_half_x, cfg.arena_half_z) - 2.0f;
     const float clamped_half_d = min_f(half_d, max_f(1.5f, max_r));
 
     const float cx = cosf(angle) * clamped_half_d;
     const float cz = sinf(angle) * clamped_half_d;
 
-    // Yaw facing from (x0, z0) toward (x1, z1) in MC coordinates:
-    // forward vector is (-sin(yaw), +cos(yaw)) => yaw = atan2(-dx, dz) * 180 / PI
     const float yaw0_base = atan2f(-(-2.0f * cx), (-2.0f * cz)) * (180.0f / mc::PI_F);
     const float yaw1_base = wrap_degrees(yaw0_base + 180.0f);
 
@@ -61,6 +58,21 @@ MCSIM_HD void reset_arena_impl(ArenaSoA& soa, int32_t env_id, const SimConfig& c
     p0.is_crouching    = 0;
     p0.horiz_collision = 0;
 
+    // Kit inventory & effect defaults
+    p0.selected_slot   = 0;
+    p0.use_kind        = mc::USE_NONE;
+    p0.crossbow_loaded = 0;
+    p0.item_cooldown   = 0;
+    p0.use_ticks       = 0;
+    p0.shield_cooldown = 0;
+    p0.arrows          = cfg.initial_arrows;
+    p0.heal_pots       = cfg.initial_heal_pots;
+    p0.speed_pots      = cfg.initial_speed_pots;
+    p0.strength_pots   = cfg.initial_strength_pots;
+    p0.food_items      = cfg.initial_food_items;
+    p0.speed_ticks     = 0;
+    p0.strength_ticks  = 0;
+
     PlayerState p1 = p0;
     p1.x   = static_cast<real_t>(-cx);
     p1.z   = static_cast<real_t>(-cz);
@@ -68,14 +80,32 @@ MCSIM_HD void reset_arena_impl(ArenaSoA& soa, int32_t env_id, const SimConfig& c
 
     store_player(soa, env_id, 0, p0);
     store_player(soa, env_id, 1, p1);
+
+    ProjectileState empty_pr{};
+    empty_pr.kind = mc::PROJ_NONE;
+    for (int32_t k = 0; k < mc::MAX_PROJECTILES_PER_ARENA; ++k) {
+        store_proj(soa, env_id, k, empty_pr);
+    }
+
     soa.tick_count[env_id] = 0;
     soa.done_state[env_id] = mc::DONE_RUNNING;
     soa.rng_state[env_id]  = rng;
 }
 
-// Build symmetric 44-float egocentric observation vector for player `self` observing `opp`.
+MCSIM_HD float normalized_use_progress(const PlayerState& p) {
+    if (p.use_kind == mc::USE_SHIELD)   return min_f(1.0f, static_cast<float>(p.use_ticks) / static_cast<float>(mc::SHIELD_RAISE_DELAY_TICKS));
+    if (p.use_kind == mc::USE_BOW)      return min_f(1.0f, static_cast<float>(p.use_ticks) / static_cast<float>(mc::BOW_FULL_CHARGE_TICKS));
+    if (p.use_kind == mc::USE_CROSSBOW) return min_f(1.0f, static_cast<float>(p.use_ticks) / static_cast<float>(mc::CROSSBOW_CHARGE_TICKS));
+    if (p.use_kind == mc::USE_EAT)      return min_f(1.0f, static_cast<float>(p.use_ticks) / static_cast<float>(mc::EAT_DURATION_TICKS));
+    return 0.0f;
+}
+
+// Build symmetric 76-float egocentric observation vector for player `self` observing `opp`.
+// Indices 0..43 are BIT-IDENTICAL to v0.1 Sword obs for seamless backward compatibility!
 MCSIM_HD void write_player_obs(const PlayerState& self,
                                const PlayerState& opp,
+                               uint8_t self_id,
+                               const ProjectileState* projs,
                                const SimConfig& cfg,
                                float* out) {
     const float inv_hx = 1.0f / max_f(cfg.arena_half_x, 1.0f);
@@ -86,21 +116,21 @@ MCSIM_HD void write_player_obs(const PlayerState& self,
     const float sy = sinf(yaw_rad);
     const float cy = cosf(yaw_rad);
 
-    // MC forward horizontal unit vector: (-sin(yaw), +cos(yaw))
-    // MC right   horizontal unit vector: (-cos(yaw), -sin(yaw))
     const float fwd_x = -sy, fwd_z =  cy;
     const float rgt_x = -cy, rgt_z = -sy;
 
-    // Self velocity in local (forward, right, y) frame
     const float svx = static_cast<float>(self.vx);
     const float svy = static_cast<float>(self.vy);
     const float svz = static_cast<float>(self.vz);
     const float self_vfwd = svx * fwd_x + svz * fwd_z;
     const float self_vrgt = svx * rgt_x + svz * rgt_z;
 
-    const float self_cd = get_attack_strength_scale(self.attack_ticker, cfg.weapon_attack_speed, 0.0f);
+    float self_dmg_dummy = 0.0f, self_atk_spd = cfg.weapon_attack_speed;
+    bool self_axe_dummy = false;
+    get_active_weapon_stats(self, cfg, self_dmg_dummy, self_atk_spd, self_axe_dummy);
+    const float self_cd = get_attack_strength_scale(self.attack_ticker, self_atk_spd, 0.0f);
 
-    // 0..19: Self state (20 floats)
+    // 0..19: Self base state (20 floats)
     out[0]  = static_cast<float>(self.x) * inv_hx;
     out[1]  = static_cast<float>(self.y) * inv_hh;
     out[2]  = static_cast<float>(self.z) * inv_hz;
@@ -132,14 +162,12 @@ MCSIM_HD void write_player_obs(const PlayerState& self,
     const float rel_fwd = rdx * fwd_x + rdz * fwd_z;
     const float rel_rgt = rdx * rgt_x + rdz * rgt_z;
 
-    // Opponent velocity in self's local frame
     const float ovx = static_cast<float>(opp.vx);
     const float ovy = static_cast<float>(opp.vy);
     const float ovz = static_cast<float>(opp.vz);
     const float opp_vfwd = ovx * fwd_x + ovz * fwd_z;
     const float opp_vrgt = ovx * rgt_x + ovz * rgt_z;
 
-    // Aim error to opponent chest center
     const float self_eye_y = static_cast<float>(player_eye_y(self));
     const float opp_mid_y  = static_cast<float>(opp.y) + (opp.is_crouching ? 0.75f : 0.9f);
     const float target_dy  = opp_mid_y - self_eye_y;
@@ -150,23 +178,23 @@ MCSIM_HD void write_player_obs(const PlayerState& self,
     const float target_pitch_deg = -atan2f(target_dy, max_f(dist_horiz, 1e-5f)) * (180.0f / mc::PI_F);
     const float pitch_err_deg    = target_pitch_deg - self.pitch;
 
-    // Opponent facing dot product toward self (+1 = opponent looking right at self)
     const float opp_yaw_rad = opp.yaw * mc::DEG_TO_RAD;
     const float opp_fx = -sinf(opp_yaw_rad);
     const float opp_fz =  cosf(opp_yaw_rad);
     const float inv_dh = 1.0f / max_f(dist_horiz, 1e-5f);
     const float opp_facing_dot = (opp_fx * (-rdx) + opp_fz * (-rdz)) * inv_dh;
 
-    // Exact eye-to-AABB distance & raycast hit check
     const AABB opp_box = player_aabb(opp);
     const float aabb_dist = sqrtf(static_cast<float>(
         aabb_distance_sqr_to_point(opp_box, self.x, player_eye_y(self), self.z)));
     real_t hit_d = real_t(0);
     const bool aim_on_target = can_hit_target(self, opp, cfg, hit_d);
 
-    const float opp_cd = get_attack_strength_scale(opp.attack_ticker, cfg.weapon_attack_speed, 0.0f);
+    float opp_dmg_dummy = 0.0f, opp_atk_spd = cfg.weapon_attack_speed;
+    bool opp_axe_dummy = false;
+    get_active_weapon_stats(opp, cfg, opp_dmg_dummy, opp_atk_spd, opp_axe_dummy);
+    const float opp_cd = get_attack_strength_scale(opp.attack_ticker, opp_atk_spd, 0.0f);
 
-    // Distance to arena walls (normalized)
     const float dx_pos = (cfg.arena_half_x - static_cast<float>(self.x)) * inv_hx;
     const float dx_neg = (cfg.arena_half_x + static_cast<float>(self.x)) * inv_hx;
     const float dz_pos = (cfg.arena_half_z - static_cast<float>(self.z)) * inv_hz;
@@ -197,6 +225,75 @@ MCSIM_HD void write_player_obs(const PlayerState& self,
     out[41] = dx_neg;
     out[42] = dz_pos;
     out[43] = dz_neg;
+
+    // 44..55: Self kit/item/shield/potion/buff state (12 floats)
+    const bool self_blocking = (self.use_kind == mc::USE_SHIELD && self.use_ticks >= mc::SHIELD_RAISE_DELAY_TICKS && self.shield_cooldown == 0);
+    out[44] = static_cast<float>(self.selected_slot) * 0.25f;
+    out[45] = (self.use_kind != mc::USE_NONE) ? 1.0f : 0.0f;
+    out[46] = normalized_use_progress(self);
+    out[47] = self_blocking ? 1.0f : 0.0f;
+    out[48] = static_cast<float>(self.shield_cooldown) / static_cast<float>(mc::SHIELD_DISABLE_TICKS);
+    out[49] = static_cast<float>(self.crossbow_loaded);
+    out[50] = static_cast<float>(self.arrows) / 6.0f;
+    out[51] = static_cast<float>(self.heal_pots) / 28.0f;
+    out[52] = static_cast<float>(self.speed_pots) / 3.0f;
+    out[53] = static_cast<float>(self.strength_pots) / 3.0f;
+    out[54] = static_cast<float>(self.speed_ticks) / static_cast<float>(mc::SPEED_II_DURATION_TICKS);
+    out[55] = static_cast<float>(self.strength_ticks) / static_cast<float>(mc::STRENGTH_II_DURATION_TICKS);
+
+    // 56..65: Opponent kit/item/shield/potion/buff state (10 floats)
+    const bool opp_blocking = (opp.use_kind == mc::USE_SHIELD && opp.use_ticks >= mc::SHIELD_RAISE_DELAY_TICKS && opp.shield_cooldown == 0);
+    out[56] = static_cast<float>(opp.selected_slot) * 0.25f;
+    out[57] = (opp.use_kind != mc::USE_NONE) ? 1.0f : 0.0f;
+    out[58] = normalized_use_progress(opp);
+    out[59] = opp_blocking ? 1.0f : 0.0f;
+    out[60] = static_cast<float>(opp.shield_cooldown) / static_cast<float>(mc::SHIELD_DISABLE_TICKS);
+    out[61] = static_cast<float>(opp.crossbow_loaded);
+    out[62] = static_cast<float>(opp.arrows) / 6.0f;
+    out[63] = static_cast<float>(opp.heal_pots) / 28.0f;
+    out[64] = static_cast<float>(opp.speed_ticks) / static_cast<float>(mc::SPEED_II_DURATION_TICKS);
+    out[65] = static_cast<float>(opp.strength_ticks) / static_cast<float>(mc::STRENGTH_II_DURATION_TICKS);
+
+    // 66..75: Nearest active projectile in local frame + kit ID (10 floats)
+    int32_t best_k = -1;
+    float best_d2 = 1e9f;
+    if (projs && cfg.kit_id != mc::KIT_SWORD) {
+        for (int32_t k = 0; k < mc::MAX_PROJECTILES_PER_ARENA; ++k) {
+            if (projs[k].kind == mc::PROJ_NONE) continue;
+            const float px = static_cast<float>(projs[k].x - self.x);
+            const float py = static_cast<float>(projs[k].y - self.y);
+            const float pz = static_cast<float>(projs[k].z - self.z);
+            float d2 = px * px + py * py + pz * pz;
+            // Prioritize incoming enemy arrows slightly
+            if (projs[k].owner != self_id && projs[k].kind == mc::PROJ_ARROW) d2 *= 0.25f;
+            if (d2 < best_d2) {
+                best_d2 = d2;
+                best_k = k;
+            }
+        }
+    }
+
+    if (best_k >= 0) {
+        const ProjectileState& pr = projs[best_k];
+        const float px = static_cast<float>(pr.x - self.x);
+        const float py = static_cast<float>(pr.y - self.y);
+        const float pz = static_cast<float>(pr.z - self.z);
+        const float pvx = static_cast<float>(pr.vx);
+        const float pvy = static_cast<float>(pr.vy);
+        const float pvz = static_cast<float>(pr.vz);
+        out[66] = 1.0f;
+        out[67] = (pr.kind == mc::PROJ_ARROW) ? 1.0f : 0.0f;
+        out[68] = (pr.owner != self_id) ? 1.0f : 0.0f;
+        out[69] = (px * fwd_x + pz * fwd_z) * 0.1f;
+        out[70] = py * 0.25f;
+        out[71] = (px * rgt_x + pz * rgt_z) * 0.1f;
+        out[72] = pvx * fwd_x + pvz * fwd_z;
+        out[73] = pvy;
+        out[74] = pvx * rgt_x + pvz * rgt_z;
+    } else {
+        for (int i = 66; i <= 74; ++i) out[i] = 0.0f;
+    }
+    out[75] = static_cast<float>(cfg.kit_id) * 0.5f;
 }
 
 // Execute one full 20-TPS tick for a single arena `env_id`
@@ -214,17 +311,28 @@ MCSIM_HD void step_arena_impl(ArenaSoA& soa,
     PlayerState p1 = load_player(soa, env_id, 1);
     uint64_t rng = soa.rng_state[env_id];
 
+    ProjectileState projs[mc::MAX_PROJECTILES_PER_ARENA];
+    if (cfg.kit_id != mc::KIT_SWORD) {
+        for (int32_t k = 0; k < mc::MAX_PROJECTILES_PER_ARENA; ++k) {
+            projs[k] = load_proj(soa, env_id, k);
+        }
+    }
+
     StepEvent evt0{0.0f, 0.0f, 0};
     StepEvent evt1{0.0f, 0.0f, 0};
 
-    // 1. Movement physics for both players
+    // 1. Item slot selection & right-click item use (before movement so using slows speed!)
+    tick_item_use_and_slots(p0, 0, act0, cfg, projs, evt0);
+    tick_item_use_and_slots(p1, 1, act1, cfg, projs, evt1);
+
+    // 2. Movement physics for both players
     tick_player_movement(p0, act0, cfg);
     tick_player_movement(p1, act1, cfg);
 
-    // 2. Player-player entity collision pushing
+    // 3. Player-player entity collision pushing
     resolve_entity_push(p0, p1, cfg);
 
-    // 3. Combat resolution (50/50 fair same-tick order if configured)
+    // 4. Melee combat resolution (50/50 fair same-tick order if configured)
     bool p0_first = true;
     if (cfg.randomize_attack_order) {
         p0_first = (rng_next_u64(rng) & 1ULL) == 0ULL;
@@ -238,7 +346,12 @@ MCSIM_HD void step_arena_impl(ArenaSoA& soa,
         resolve_attack(p0, p1, act0, cfg, rng, evt0, evt1);
     }
 
-    // 4. End-of-tick: increment attack strength ticker & tick FoodData
+    // 5. Projectiles (Arrows & Splash Potions)
+    if (cfg.kit_id != mc::KIT_SWORD) {
+        tick_projectiles(projs, p0, p1, evt0, evt1, cfg, rng);
+    }
+
+    // 6. End-of-tick: increment attack strength ticker & tick FoodData
     p0.attack_ticker++;
     p1.attack_ticker++;
     tick_food_and_regen(p0, cfg);
@@ -252,14 +365,19 @@ MCSIM_HD void step_arena_impl(ArenaSoA& soa,
         done = mc::DONE_TRUNCATED;
     }
 
-    // Persist state & RNG
+    // Persist state, projectiles & RNG
     soa.tick_count[env_id] = next_tick;
     soa.rng_state[env_id]  = rng;
     soa.done_state[env_id] = done;
     store_player(soa, env_id, 0, p0);
     store_player(soa, env_id, 1, p1);
+    if (cfg.kit_id != mc::KIT_SWORD) {
+        for (int32_t k = 0; k < mc::MAX_PROJECTILES_PER_ARENA; ++k) {
+            store_proj(soa, env_id, k, projs[k]);
+        }
+    }
 
-    // Emit step telemetry (always reflects the tick that just happened, before auto-reset)
+    // Emit step telemetry
     if (dmg_dealt_out) {
         dmg_dealt_out[env_id * 2 + 0] = evt0.damage_dealt;
         dmg_dealt_out[env_id * 2 + 1] = evt1.damage_dealt;
@@ -281,13 +399,19 @@ MCSIM_HD void step_arena_impl(ArenaSoA& soa,
         reset_arena_impl(soa, env_id, cfg);
         p0 = load_player(soa, env_id, 0);
         p1 = load_player(soa, env_id, 1);
+        if (cfg.kit_id != mc::KIT_SWORD) {
+            for (int32_t k = 0; k < mc::MAX_PROJECTILES_PER_ARENA; ++k) {
+                projs[k].kind = mc::PROJ_NONE;
+            }
+        }
     }
 
     // Write post-step (or post-auto-reset) egocentric observations
     if (obs_out) {
         float* base = obs_out + static_cast<size_t>(env_id) * 2 * mc::OBS_DIM;
-        write_player_obs(p0, p1, cfg, base);
-        write_player_obs(p1, p0, cfg, base + mc::OBS_DIM);
+        const ProjectileState* p_ptr = (cfg.kit_id != mc::KIT_SWORD) ? projs : nullptr;
+        write_player_obs(p0, p1, 0, p_ptr, cfg, base);
+        write_player_obs(p1, p0, 1, p_ptr, cfg, base + mc::OBS_DIM);
     }
 }
 
