@@ -1,0 +1,22 @@
+[build-system]
+requires = ["setuptools>=64"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "mcsim"
+version = "0.1.0"
+description = "CUDA-Accelerated Modern Minecraft PvP Simulator (CARL-inspired)"
+readme = "../README.md"
+requires-python = ">=3.10"
+license = {text = "MIT"}
+dependencies = ["numpy>=1.24"]
+
+[project.optional-dependencies]
+torch = ["torch>=2.1"]
+
+[tool.setuptools.packages.find]
+where = ["."]
+include = ["mcsim*"]
+
+[tool.setuptools.package-data]
+mcsim = ["*.dll", "*.so", "*.dylib"]

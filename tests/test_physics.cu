@@ -1,0 +1,414 @@
+#include <cuda_runtime.h>
+#include <cmath>
+#include <cstdio>
+#include <cstdlib>
+#include <vector>
+
+#include "mcsim/constants.hpp"
+#include "mcsim/config.hpp"
+#include "mcsim/types.hpp"
+#include "mcsim/math_utils.hpp"
+#include "mcsim/physics.hpp"
+#include "mcsim/combat.hpp"
+#include "mcsim/step.hpp"
+#include "mcsim/api.h"
+
+#define CHECK(cond, msg) do { \
+    if (!(cond)) { \
+        std::fprintf(stderr, "FAIL [%s:%d]: %s\n", __FILE__, __LINE__, msg); \
+        std::exit(1); \
+    } \
+} while (0)
+
+#define CHECK_NEAR(a, b, eps, msg) do { \
+    double _va = static_cast<double>(a); \
+    double _vb = static_cast<double>(b); \
+    if (std::fabs(_va - _vb) > (eps)) { \
+        std::fprintf(stderr, "FAIL [%s:%d]: %s (got %.8f, expected %.8f, diff %.8f > %.8f)\n", \
+                     __FILE__, __LINE__, msg, _va, _vb, std::fabs(_va - _vb), (double)(eps)); \
+        std::exit(1); \
+    } \
+} while (0)
+
+static mcsim::PlayerState make_player(float x, float y, float z, float yaw, float pitch = 0.0f) {
+    mcsim::PlayerState p{};
+    p.x = x; p.y = y; p.z = z;
+    p.yaw = yaw; p.pitch = pitch;
+    p.health = 20.0f;
+    p.attack_ticker = 20;
+    p.food_level = 20;
+    p.saturation = 5.0f;
+    p.on_ground = 1;
+    return p;
+}
+
+static void test_walk_and_sprint_speed() {
+    auto cfg = mcsim::default_sword_config();
+    cfg.arena_half_x = 1000.0f;
+    cfg.arena_half_z = 1000.0f;
+    cfg.enable_natural_regen = 0;
+
+    // 1. Walking speed steady state:
+    // v_t = (v_{t-1} + 0.1 * 0.98) * 0.546 => v_inf = 0.098 * 0.546 / (1 - 0.546) = 0.117859 blocks/tick?
+    // Wait: movement happens BEFORE drag! So displacement per tick = v_before_drag = v_inf + 0.098
+    // => displacement_inf = 0.098 / (1 - 0.546) = 0.21585903 blocks/tick = 4.31718 m/s!
+    auto p = make_player(0, 0, 0, 0);
+    mcsim::PlayerAction act{};
+    act.forward = 1;
+    for (int i = 0; i < 100; ++i) mcsim::tick_player_movement(p, act, cfg);
+    float z_before = static_cast<float>(p.z);
+    mcsim::tick_player_movement(p, act, cfg);
+    float walk_bpt = static_cast<float>(p.z) - z_before;
+    CHECK_NEAR(walk_bpt * 20.0f, 4.31718f, 1e-3f, "Vanilla walk speed must be 4.317 m/s");
+
+    // 2. Sprinting speed steady state:
+    // displacement_inf = 0.13 * 0.98 / (1 - 0.546) = 0.28061674 blocks/tick = 5.61233 m/s!
+    p = make_player(0, 0, 0, 0);
+    act.sprint = 1;
+    for (int i = 0; i < 100; ++i) mcsim::tick_player_movement(p, act, cfg);
+    z_before = static_cast<float>(p.z);
+    mcsim::tick_player_movement(p, act, cfg);
+    float sprint_bpt = static_cast<float>(p.z) - z_before;
+    CHECK_NEAR(sprint_bpt * 20.0f, 5.61233f, 1e-3f, "Vanilla sprint speed must be 5.612 m/s");
+
+    // 3. Sneaking speed: 0.3x walk speed => ~1.295 m/s
+    p = make_player(0, 0, 0, 0);
+    act.sprint = 0;
+    act.sneak = 1;
+    for (int i = 0; i < 100; ++i) mcsim::tick_player_movement(p, act, cfg);
+    z_before = static_cast<float>(p.z);
+    mcsim::tick_player_movement(p, act, cfg);
+    float sneak_bpt = static_cast<float>(p.z) - z_before;
+    CHECK_NEAR(sneak_bpt * 20.0f, 4.31718f * 0.3f, 1e-3f, "Vanilla sneak speed must be 1.295 m/s");
+
+    // 4. Diagonal movement (1.21.5+ / 26.4 modifyInputSpeedForSquareMovement):
+    // W+A has unit vector (1/sqrt2, 1/sqrt2) * min(0.98 * sqrt2, 1.0) = magnitude 1.0 (not 0.98!)
+    p = make_player(0, 0, 0, 0);
+    mcsim::PlayerAction diag{};
+    diag.forward = 1;
+    diag.strafe  = 1;
+    for (int i = 0; i < 100; ++i) mcsim::tick_player_movement(p, diag, cfg);
+    float x0 = static_cast<float>(p.x), z0 = static_cast<float>(p.z);
+    mcsim::tick_player_movement(p, diag, cfg);
+    float dx = static_cast<float>(p.x) - x0;
+    float dz = static_cast<float>(p.z) - z0;
+    float diag_speed_mps = std::sqrt(dx * dx + dz * dz) * 20.0f;
+    // 0.1 / (1 - 0.546) * 20 = 4.405286 m/s (classic MC 2% diagonal boost!)
+    CHECK_NEAR(diag_speed_mps, 4.40529f, 1e-3f, "Diagonal walk speed with square movement clamp");
+
+    std::printf("[PASS] test_walk_and_sprint_speed (walk=%.3f m/s, sprint=%.3f m/s, diag=%.3f m/s)\n",
+                walk_bpt * 20.0f, sprint_bpt * 20.0f, diag_speed_mps);
+}
+
+static void test_jump_arc_and_sprint_jump() {
+    auto cfg = mcsim::default_sword_config();
+    cfg.enable_natural_regen = 0;
+
+    auto p = make_player(0, 0, 0, 0);
+    mcsim::PlayerAction act{};
+    act.jump = 1;
+
+    float max_y = 0.0f;
+    int airborne_ticks = 0;
+    for (int t = 0; t < 20; ++t) {
+        mcsim::tick_player_movement(p, act, cfg);
+        act.jump = 0; // release space after tick 0
+        if (static_cast<float>(p.y) > max_y) max_y = static_cast<float>(p.y);
+        if (!p.on_ground) airborne_ticks++;
+        if (t > 0 && p.on_ground) break;
+    }
+    // Exact vanilla jump apex height is 1.252203 blocks, lasting 11 airborne ticks (lands on tick 12)
+    CHECK_NEAR(max_y, 1.252203f, 1e-3f, "Vanilla jump apex height must be 1.2522 blocks");
+    CHECK(airborne_ticks == 11, "Vanilla jump must be airborne for 11 ticks");
+
+    // Sprint jump horizontal boost (+0.2 in facing direction)
+    p = make_player(0, 0, 0, 0);
+    mcsim::PlayerAction sj{};
+    sj.forward = 1;
+    sj.sprint  = 1;
+    sj.jump    = 1;
+    mcsim::tick_player_movement(p, sj, cfg);
+    // Tick 0 displacement on ground before drag: 0.2 (sprint jump) + 0.13 * 0.98 = 0.3274 blocks
+    CHECK_NEAR(p.z, 0.3274f, 1e-3f, "Sprint-jump first-tick displacement");
+
+    std::printf("[PASS] test_jump_arc_and_sprint_jump (apex=%.4f blocks, air_ticks=%d)\n",
+                max_y, airborne_ticks);
+}
+
+static void test_diamond_sword_armor_and_crits() {
+    auto cfg = mcsim::default_sword_config();
+    cfg.enable_natural_regen = 0;
+
+    // 1. Full charged normal Diamond Sword hit vs Full Diamond Armor (20 armor, 8 toughness):
+    // raw = 7.0f; f = 2 + 8/4 = 4.0f; g = 20 - 7/4 = 18.25; final = 7 * (1 - 18.25/25) = 1.89f
+    float norm_dmg = mcsim::compute_damage_after_armor_and_prot(7.0f, cfg);
+    CHECK_NEAR(norm_dmg, 1.89f, 1e-5f, "Diamond sword normal hit vs full diamond armor must be 1.89 HP");
+
+    // 2. Full charged Critical hit:
+    // raw = 10.5f; g = 20 - 10.5/4 = 17.375; final = 10.5 * (1 - 17.375/25) = 3.2025f
+    float crit_dmg = mcsim::compute_damage_after_armor_and_prot(10.5f, cfg);
+    CHECK_NEAR(crit_dmg, 3.2025f, 1e-5f, "Diamond sword crit vs full diamond armor must be 3.2025 HP");
+
+    // 3. Live combat check: falling non-sprinting attacker lands a crit
+    // At y = 0.5 (eye = 2.12), pitch = +15 deg aims straight through target's upper body at z = 2.5
+    auto attacker = make_player(0, 0.5f, 0, 0, 15.0f);
+    attacker.on_ground = 0;
+    attacker.fall_distance = 0.2f;
+    attacker.is_sprinting = 0;
+    attacker.attack_ticker = 13; // > 12.5 delay -> scale = 1.0
+
+    auto target = make_player(0, 0, 2.5f, 180, 0);
+    mcsim::PlayerAction swing{};
+    swing.attack = 1;
+    uint64_t rng = 12345ULL;
+    mcsim::StepEvent e_att{}, e_tgt{};
+    mcsim::resolve_attack(attacker, target, swing, cfg, rng, e_att, e_tgt);
+
+    CHECK((e_att.flags & mcsim::mc::FLAG_WAS_CRIT) != 0, "Falling non-sprinting attack must be a crit");
+    CHECK_NEAR(e_att.damage_dealt, 3.2025f, 1e-4f, "Crit damage dealt must equal 3.2025 HP");
+    CHECK_NEAR(target.health, 20.0f - 3.2025f, 1e-4f, "Target HP after crit");
+    CHECK(target.damage_cooldown == 20, "Target damage_cooldown set to 20");
+    CHECK(attacker.attack_ticker == 0, "Attacker cooldown reset to 0");
+
+    // 4. Verify sprinting prevents crit (even while falling!) and deals sprint KB instead
+    attacker = make_player(0, 0.5f, 0, 0, 15.0f);
+    attacker.on_ground = 0;
+    attacker.fall_distance = 0.2f;
+    attacker.is_sprinting = 1;
+    attacker.vz = 0.3f;
+    attacker.attack_ticker = 13;
+    target = make_player(0, 0, 2.5f, 180, 0);
+    e_att = {}; e_tgt = {};
+    mcsim::resolve_attack(attacker, target, swing, cfg, rng, e_att, e_tgt);
+
+    CHECK((e_att.flags & mcsim::mc::FLAG_WAS_CRIT) == 0, "Sprinting attack cannot be a crit in 1.9+/26.4");
+    CHECK((e_att.flags & mcsim::mc::FLAG_WAS_SPRINT_KB) != 0, "Sprinting full attack must deal sprint KB");
+    CHECK_NEAR(e_att.damage_dealt, 1.89f, 1e-4f, "Sprinting hit deals normal 1.89 HP");
+    CHECK(attacker.is_sprinting == 0, "Sprint hit must reset attacker sprinting (W-tap mechanic!)");
+    CHECK_NEAR(attacker.vz, 0.3f * 0.6f, 1e-5f, "Sprint hit must multiply attacker horiz vel by 0.6");
+    // Target velocity after double knockback (0.4 default + 0.5 sprint):
+    // After default KB: vz = 0/2 - (-1)*0.4 = +0.4
+    // After extra KB:   vz = 0.4/2 - (-1)*0.5 = +0.7!
+    CHECK_NEAR(target.vz, 0.7f, 1e-4f, "Target Z velocity after sprint hit double-KB must be 0.7");
+    CHECK_NEAR(target.vy, 0.4f, 1e-4f, "Target Y velocity capped at 0.4");
+
+    std::printf("[PASS] test_diamond_sword_armor_and_crits (normal=%.2f, crit=%.4f, sprint_kb_vz=%.3f)\n",
+                norm_dmg, crit_dmg, static_cast<float>(target.vz));
+}
+
+static void test_iframes_and_damage_diff_override() {
+    auto cfg = mcsim::default_sword_config();
+    cfg.enable_natural_regen = 0;
+
+    auto a = make_player(0, 0, 0, 0, 0);
+    auto b = make_player(0, 0, 2.0f, 180, 0);
+    mcsim::PlayerAction swing{};
+    swing.attack = 1;
+    uint64_t rng = 99ULL;
+
+    // Hit 1: Normal 7.0 raw damage -> sets damage_cooldown = 20, last_hurt = 7.0
+    mcsim::StepEvent ea{}, eb{};
+    mcsim::resolve_attack(a, b, swing, cfg, rng, ea, eb);
+    CHECK_NEAR(ea.damage_dealt, 1.89f, 1e-4f, "First hit deals 1.89");
+
+    // Hit 2 immediately during i-frames (damage_cooldown = 20 > 10) with SAME damage (7.0) -> blocked!
+    a.attack_ticker = 20;
+    ea = {}; eb = {};
+    mcsim::resolve_attack(a, b, swing, cfg, rng, ea, eb);
+    CHECK((ea.flags & mcsim::mc::FLAG_BLOCKED_IFRAMES) != 0, "Equal damage during i-frames must be blocked");
+    CHECK_NEAR(ea.damage_dealt, 0.0f, 1e-6f, "Blocked hit deals 0 damage");
+
+    // Hit 3 during i-frames with HIGHER damage (crit 10.5 raw > 7.0 last_hurt) -> deals diff 3.5 raw, NO default KB!
+    a.attack_ticker = 20;
+    a.on_ground = 0;
+    a.fall_distance = 0.3f;
+    float prev_vz = static_cast<float>(b.vz);
+    ea = {}; eb = {};
+    mcsim::resolve_attack(a, b, swing, cfg, rng, ea, eb);
+    // Diff raw = 10.5 - 7.0 = 3.5; g = 20 - 3.5/4 = 19.125; dmg = 3.5 * (1 - 19.125/25) = 0.8225
+    CHECK_NEAR(ea.damage_dealt, 0.8225f, 1e-4f, "Higher damage during i-frames deals diff after armor");
+    CHECK_NEAR(b.vz, prev_vz, 1e-6f, "Damage-diff override must NOT apply default knockback");
+
+    std::printf("[PASS] test_iframes_and_damage_diff_override\n");
+}
+
+static void test_reach_raycast() {
+    auto cfg = mcsim::default_sword_config();
+    auto a = make_player(0, 0, 0, 0, 0); // Eye at (0, 1.62, 0), looking +Z
+    mcsim::real_t dist = 0;
+
+    // Target box has min_z = z - 0.3. At z = 3.29, min_z = 2.99 <= 3.0 -> HIT!
+    auto b_in = make_player(0, 0, 3.29f, 180, 0);
+    CHECK(mcsim::can_hit_target(a, b_in, cfg, dist), "Target at 2.99 edge distance must be hittable");
+    CHECK_NEAR(dist, 2.99f, 1e-4f, "Exact hit distance");
+
+    // At z = 3.31, min_z = 3.01 > 3.0 -> MISS!
+    auto b_out = make_player(0, 0, 3.31f, 180, 0);
+    CHECK(!mcsim::can_hit_target(a, b_out, cfg, dist), "Target at 3.01 edge distance must miss");
+
+    // Aiming 45 deg off -> MISS!
+    a.yaw = 45.0f;
+    CHECK(!mcsim::can_hit_target(a, b_in, cfg, dist), "Aiming away from hitbox must miss");
+
+    std::printf("[PASS] test_reach_raycast\n");
+}
+
+static void test_cpu_vs_gpu_parity() {
+    constexpr int32_t N = 512;
+    constexpr int32_t STEPS = 150;
+
+    MCSimConfigC cfg_c{};
+    mcsim_default_config(&cfg_c);
+    cfg_c.auto_reset = 1;
+    cfg_c.seed = 2026ULL;
+
+    MCSimHandle* sim = mcsim_create(N, &cfg_c, 0);
+    CHECK(sim != nullptr, "mcsim_create succeeded");
+
+    // Pull initial states from GPU to mirror identically on CPU
+    std::vector<MCSimPlayerStateC> init_states(N * 2);
+    std::vector<int32_t> init_ticks(N);
+    CHECK(mcsim_get_states_host(sim, init_states.data(), init_ticks.data()) == 0, "get_states");
+
+    // Allocate CPU SoA
+    mcsim::SimConfig cfg{};
+    std::memcpy(&cfg, &cfg_c, sizeof(cfg));
+    mcsim::ArenaSoA cpu{};
+    cpu.num_envs = N;
+    std::vector<mcsim::real_t> x(N*2), y(N*2), z(N*2), vx(N*2), vy(N*2), vz(N*2);
+    std::vector<float> yaw(N*2), pitch(N*2), hp(N*2), fd(N*2), lh(N*2), sat(N*2), exh(N*2);
+    std::vector<int32_t> at(N*2), ht(N*2), dc(N*2), nj(N*2), fl(N*2), ft(N*2), tc(N);
+    std::vector<uint8_t> og(N*2), sp(N*2), cr(N*2), hc(N*2), ds(N);
+    std::vector<uint64_t> rng(N);
+
+    cpu.x = x.data(); cpu.y = y.data(); cpu.z = z.data();
+    cpu.vx = vx.data(); cpu.vy = vy.data(); cpu.vz = vz.data();
+    cpu.yaw = yaw.data(); cpu.pitch = pitch.data(); cpu.health = hp.data();
+    cpu.fall_distance = fd.data(); cpu.last_hurt = lh.data();
+    cpu.saturation = sat.data(); cpu.exhaustion = exh.data();
+    cpu.attack_ticker = at.data(); cpu.hurt_time = ht.data();
+    cpu.damage_cooldown = dc.data(); cpu.no_jump_delay = nj.data();
+    cpu.food_level = fl.data(); cpu.food_tick_timer = ft.data();
+    cpu.on_ground = og.data(); cpu.is_sprinting = sp.data();
+    cpu.is_crouching = cr.data(); cpu.horiz_collision = hc.data();
+    cpu.tick_count = tc.data(); cpu.rng_state = rng.data(); cpu.done_state = ds.data();
+
+    for (int32_t e = 0; e < N; ++e) {
+        uint64_t s = mcsim::splitmix64(cfg.seed ^ (static_cast<uint64_t>(e) * 0x9e3779b97f4a7c15ULL + 1ULL));
+        if (s == 0ULL) s = 0x2545F4914F6CDD1DULL;
+        cpu.rng_state[e] = s;
+        mcsim::reset_arena_impl(cpu, e, cfg);
+    }
+
+    // Check initial reset parity
+    for (int32_t e = 0; e < N; ++e) {
+        for (int p = 0; p < 2; ++p) {
+            auto ps = mcsim::load_player(cpu, e, p);
+            const auto& gs = init_states[e * 2 + p];
+            CHECK_NEAR(ps.x, gs.x, 1e-4f, "Reset parity x");
+            CHECK_NEAR(ps.z, gs.z, 1e-4f, "Reset parity z");
+            CHECK_NEAR(ps.yaw, gs.yaw, 1e-3f, "Reset parity yaw");
+        }
+    }
+
+    // Step both CPU and GPU with identical aggressive PvP actions
+    std::vector<int8_t>  act_disc(N * 2 * mcsim::mc::DISCRETE_ACTION_DIM);
+    std::vector<float>   act_aim(N * 2 * mcsim::mc::AIM_ACTION_DIM);
+    std::vector<float>   gpu_obs(N * 2 * mcsim::mc::OBS_DIM);
+    std::vector<float>   cpu_obs(N * 2 * mcsim::mc::OBS_DIM);
+    std::vector<float>   gpu_dealt(N * 2), cpu_dealt(N * 2);
+    std::vector<uint8_t> gpu_flags(N * 2), cpu_flags(N * 2);
+    std::vector<uint8_t> gpu_dones(N), cpu_dones(N);
+
+    uint64_t action_rng = 77777ULL;
+    int total_hits = 0;
+    int total_crits = 0;
+    int total_kills = 0;
+
+    for (int32_t step = 0; step < STEPS; ++step) {
+        for (int32_t e = 0; e < N; ++e) {
+            for (int p = 0; p < 2; ++p) {
+                int slot = e * 2 + p;
+                int8_t* d = act_disc.data() + slot * mcsim::mc::DISCRETE_ACTION_DIM;
+                float*  a = act_aim.data()  + slot * mcsim::mc::AIM_ACTION_DIM;
+                uint64_t r = mcsim::rng_next_u64(action_rng);
+                d[0] = 1;
+                d[1] = static_cast<int8_t>((r & 3ULL) == 0 ? 1 : ((r & 3ULL) == 1 ? -1 : 0));
+                d[2] = static_cast<int8_t>(((r >> 2) & 7ULL) == 0 ? 1 : 0);
+                d[3] = static_cast<int8_t>(((r >> 5) & 1ULL));
+                d[4] = 0;
+                d[5] = static_cast<int8_t>((step % 13 == 0) ? 1 : 0);
+                d[6] = 0;
+                a[0] = static_cast<float>(static_cast<int>((r >> 8) & 15ULL) - 7) * 0.5f;
+                a[1] = 0.0f;
+            }
+        }
+
+        CHECK(mcsim_step_host(sim, act_disc.data(), act_aim.data(),
+                              gpu_obs.data(), gpu_dealt.data(), nullptr,
+                              gpu_flags.data(), gpu_dones.data()) == 0, "mcsim_step_host");
+
+        for (int32_t e = 0; e < N; ++e) {
+            mcsim::PlayerAction a0{}, a1{};
+            auto load_a = [&](int slot, mcsim::PlayerAction& out) {
+                int8_t* d = act_disc.data() + slot * mcsim::mc::DISCRETE_ACTION_DIM;
+                float*  a = act_aim.data()  + slot * mcsim::mc::AIM_ACTION_DIM;
+                out.forward = d[0]; out.strafe = d[1]; out.jump = d[2];
+                out.sprint = d[3]; out.sneak = d[4]; out.attack = d[5]; out.reserved = d[6];
+                out.delta_yaw = a[0]; out.delta_pitch = a[1];
+            };
+            load_a(e * 2 + 0, a0);
+            load_a(e * 2 + 1, a1);
+            mcsim::step_arena_impl(cpu, e, a0, a1, cfg,
+                                   cpu_obs.data(), cpu_dealt.data(), nullptr,
+                                   cpu_flags.data(), cpu_dones.data());
+            for (int p = 0; p < 2; ++p) {
+                uint8_t f = gpu_flags[e * 2 + p];
+                if (f & mcsim::mc::FLAG_LANDED_HIT) total_hits++;
+                if (f & mcsim::mc::FLAG_WAS_CRIT)   total_crits++;
+                if (f & mcsim::mc::FLAG_KILLED_OPPONENT) total_kills++;
+            }
+        }
+    }
+
+    // Compare final states between CPU reference and CUDA kernel
+    std::vector<MCSimPlayerStateC> final_gpu(N * 2);
+    CHECK(mcsim_get_states_host(sim, final_gpu.data(), nullptr) == 0, "final get_states");
+
+    float max_pos_err = 0.0f;
+    float max_hp_err  = 0.0f;
+    for (int32_t e = 0; e < N; ++e) {
+        for (int p = 0; p < 2; ++p) {
+            auto cp = mcsim::load_player(cpu, e, p);
+            const auto& gp = final_gpu[e * 2 + p];
+            float pe = std::fabs(static_cast<float>(cp.x) - gp.x) +
+                       std::fabs(static_cast<float>(cp.y) - gp.y) +
+                       std::fabs(static_cast<float>(cp.z) - gp.z);
+            float he = std::fabs(cp.health - gp.health);
+            if (pe > max_pos_err) max_pos_err = pe;
+            if (he > max_hp_err)  max_hp_err  = he;
+        }
+    }
+    CHECK(max_pos_err < 1e-3f, "CPU vs GPU position parity over 150 ticks");
+    CHECK(max_hp_err  < 1e-3f, "CPU vs GPU health parity over 150 ticks");
+
+    // Verify obs has zero NaNs / Infs
+    for (size_t i = 0; i < gpu_obs.size(); ++i) {
+        CHECK(std::isfinite(gpu_obs[i]), "Observation must be finite (no NaN/Inf)");
+    }
+
+    mcsim_destroy(sim);
+    std::printf("[PASS] test_cpu_vs_gpu_parity (%d envs x %d steps: max_pos_err=%.2e, max_hp_err=%.2e, hits=%d, crits=%d, kills=%d)\n",
+                N, STEPS, max_pos_err, max_hp_err, total_hits, total_crits, total_kills);
+}
+
+int main() {
+    test_walk_and_sprint_speed();
+    test_jump_arc_and_sprint_jump();
+    test_diamond_sword_armor_and_crits();
+    test_iframes_and_damage_diff_override();
+    test_reach_raycast();
+    test_cpu_vs_gpu_parity();
+    std::printf("\nALL MCSIM PHYSICS & CUDA PARITY TESTS PASSED!\n");
+    return 0;
+}
