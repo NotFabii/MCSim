@@ -1,3 +1,7 @@
+<p align="center">
+  <img src="docs/logo.png" alt="MCGym Logo" width="140" />
+</p>
+
 # MCSim — CUDA-Accelerated Modern Minecraft PvP Simulator
 
 **GPU-resident CUDA simulator for Modern Minecraft PvP Reinforcement Learning.**
