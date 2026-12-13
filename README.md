@@ -121,9 +121,10 @@ MCSim/
 ## Roadmap
 
 - [x] **v0.1 — Sword PvP CUDA Simulator**: Bytecode-accurate MC 26.4 Diamond Sword + Diamond Armor physics, CPU/GPU parity tests, >115M env-steps/s on RTX 4060.
-- [ ] **v0.2 — Ultra-Fast GPU Learner**: Pure-GPU PPO + Historical Self-Play (PFSP) + ELO tracking (zero CPU bottleneck).
-- [ ] **v0.3 — Visualizer & Sim-to-Real**: Live Minestom Spectator Bridge ("RLViser for MC") & ONNX deployment into real Minecraft 26.4 (Fabric client mod / Azalea bot / server NPC).
-- [ ] **v0.4 — More Modern Kits**: Axe + Shield (5-tick raise delay, 5s Axe disable, Crossbow), DiaPot/NethPot (Splash Potions, Gapples, Ender Pearls, Netherite KB resistance), SMP / Mace / Crystal PvP.
+- [x] **v0.2 — Ultra-Fast GPU Learner ([MCGym-PPO](https://github.com/NotFabii/MCGym-PPO))**: Pure-GPU CUDA-Graphed PPO + Historical Self-Play (PFSP) + scripted W-Tapper benchmark (~500k+ agent-steps/s on RTX 4060, 100% winrate vs. Scripted W-Tapper).
+- [x] **v0.3 — Live 3D Visualizer ([MCViser](https://github.com/NotFabii/MCViser))**: Browser-based 3D WebGL visualizer with built-in copyright-free voxel assets, natural acoustic foley SFX, drag-and-drop `.zip` Resource Pack hot-swapping, and read-only local Minecraft asset streaming.
+- [ ] **v0.4 — Sim-to-Real Deployment**: ONNX / TorchScript deployment into real Minecraft 26.4 (Fabric client mod / Azalea bot / Minestom server NPC).
+- [ ] **v0.5 — More Modern Kits**: Axe + Shield (5-tick raise delay, 5s Axe disable, Crossbow), DiaPot/NethPot (Splash Potions, Gapples, Ender Pearls, Netherite KB resistance), SMP / Mace / Crystal PvP.
 
 Contributions from the **RLGym** and **Minecraft PvP** communities are very welcome! See [CONTRIBUTING.md](CONTRIBUTING.md).
 
