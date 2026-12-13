@@ -132,6 +132,12 @@ class MCSim:
     def sync(self) -> None:
         self._lib.mcsim_sync(self._handle)
 
+    def set_cuda_stream(self, stream_ptr: int) -> None:
+        """Execute MCSim kernels on an external CUDA stream (e.g. torch.cuda.current_stream().cuda_stream)."""
+        rc = self._lib.mcsim_set_stream(self._handle, int(stream_ptr))
+        if rc != 0:
+            raise RuntimeError(f"mcsim_set_stream failed with code {rc}")
+
     # ------------------------------------------------------------------
     # Host NumPy API (convenience for testing, scripted bots, debugging)
     # ------------------------------------------------------------------

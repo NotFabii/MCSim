@@ -124,6 +124,10 @@ MCSIM_API int32_t mcsim_set_states_host(MCSimHandle* handle, const MCSimPlayerSt
 // Synchronize CUDA stream
 MCSIM_API int32_t mcsim_sync(MCSimHandle* handle);
 
+// Bind simulator execution to an external CUDA stream (e.g. PyTorch's current_stream().cuda_stream)
+// for zero-host-sync interoperability. Pass NULL to revert to an internal owned stream.
+MCSIM_API int32_t mcsim_set_stream(MCSimHandle* handle, void* cuda_stream);
+
 #ifdef __cplusplus
 }
 #endif

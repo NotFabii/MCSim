@@ -194,8 +194,9 @@ bool alloc_dev(T*& ptr, size_t count) {
 } // namespace
 
 struct MCSimHandle {
-    int32_t          device_id = 0;
-    cudaStream_t     stream    = nullptr;
+    int32_t          device_id   = 0;
+    cudaStream_t     stream      = nullptr;
+    bool             owns_stream = true;
     mcsim::SimConfig cfg{};
     mcsim::ArenaSoA  soa{};
 
@@ -329,7 +330,7 @@ void mcsim_destroy(MCSimHandle* h) {
     cudaFree(h->d_states);
     cudaFree(h->d_ticks);
 
-    if (h->stream) cudaStreamDestroy(h->stream);
+    if (h->stream && h->owns_stream) cudaStreamDestroy(h->stream);
     delete h;
 }
 
@@ -502,6 +503,22 @@ int32_t mcsim_sync(MCSimHandle* h) {
     if (!h) return -1;
     cudaSetDevice(h->device_id);
     return (cudaStreamSynchronize(h->stream) == cudaSuccess) ? 0 : -2;
+}
+
+int32_t mcsim_set_stream(MCSimHandle* h, void* cuda_stream) {
+    if (!h) return -1;
+    cudaSetDevice(h->device_id);
+    if (h->stream && h->owns_stream) {
+        cudaStreamSynchronize(h->stream);
+        cudaStreamDestroy(h->stream);
+    }
+    if (cuda_stream) {
+        h->stream = reinterpret_cast<cudaStream_t>(cuda_stream);
+        h->owns_stream = false;
+        return 0;
+    }
+    h->owns_stream = true;
+    return (cudaStreamCreate(&h->stream) == cudaSuccess) ? 0 : -2;
 }
 
 } // extern "C"

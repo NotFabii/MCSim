@@ -184,5 +184,8 @@ def load_library() -> ctypes.CDLL:
     lib.mcsim_sync.argtypes = [c_void_p]
     lib.mcsim_sync.restype  = c_int32
 
+    lib.mcsim_set_stream.argtypes = [c_void_p, c_void_p]
+    lib.mcsim_set_stream.restype  = c_int32
+
     _LIB_CACHE = lib
     return lib
