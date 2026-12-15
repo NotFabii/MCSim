@@ -42,14 +42,20 @@ struct SimConfig {
     // Base PRNG seed
     uint64_t seed;
 
-    // Multi-Kit Configuration (v0.5: Sword, Axe, DiaPot)
-    uint8_t kit_id;                 // 0 = Sword, 1 = Axe (MCTiers), 2 = DiaPot (MCTiers)
-    uint8_t enable_shield;          // 1 = Offhand Shield enabled (Axe kit)
+    // Multi-Kit Configuration (v0.6: Sword, Axe, DiaPot, ElyMace)
+    uint8_t kit_id;                 // 0 = Sword, 1 = Axe, 2 = DiaPot, 3 = ElyMace (Full MCTiers)
+    uint8_t enable_shield;          // 1 = Offhand Shield enabled (Axe / Mace kit)
     int16_t initial_arrows;         // Shared Bow + Crossbow arrows (6 for MCTiers Axe)
     int16_t initial_heal_pots;      // Splash Healing II count (28 for MCTiers DiaPot)
     int16_t initial_speed_pots;     // Splash Speed II count (3 for MCTiers DiaPot)
     int16_t initial_strength_pots;  // Splash Strength II count (3 for MCTiers DiaPot)
-    int16_t initial_food_items;     // Golden Carrots count (64 for DiaPot, 0 for Sword/Axe)
+    int16_t initial_food_items;     // Golden Carrots (DiaPot) or Golden Apples (Mace)
+    int16_t initial_wind_charges;   // Wind Charges (64 for MCTiers Mace)
+    int16_t initial_pearls;         // Ender Pearls (16 for MCTiers Mace)
+    int16_t initial_totems;         // Totems of Undying (2 for MCTiers Mace)
+    uint8_t enable_elytra;          // 1 = Elytra flight + Chestplate swap enabled (Mace kit)
+    uint8_t initial_wearing_elytra; // 1 = Start wearing Elytra (0 = Chestplate)
+    float   feather_falling_epf;    // 12.0f for Feather Falling IV boots (Mace kit)
 };
 
 inline SimConfig default_sword_config() {
@@ -89,6 +95,12 @@ inline SimConfig default_sword_config() {
     cfg.initial_speed_pots     = 0;
     cfg.initial_strength_pots  = 0;
     cfg.initial_food_items     = 0;
+    cfg.initial_wind_charges   = 0;
+    cfg.initial_pearls         = 0;
+    cfg.initial_totems         = 0;
+    cfg.enable_elytra          = 0;
+    cfg.initial_wearing_elytra = 0;
+    cfg.feather_falling_epf    = 0.0f;
     return cfg;
 }
 
@@ -105,6 +117,12 @@ inline SimConfig default_axe_config() {
     cfg.initial_food_level     = 20;
     cfg.initial_saturation     = 5.0f;
     cfg.initial_food_items     = 0;
+    cfg.initial_wind_charges   = 0;
+    cfg.initial_pearls         = 0;
+    cfg.initial_totems         = 0;
+    cfg.enable_elytra          = 0;
+    cfg.initial_wearing_elytra = 0;
+    cfg.feather_falling_epf    = 0.0f;
     return cfg;
 }
 
@@ -124,6 +142,42 @@ inline SimConfig default_diapot_config() {
     cfg.initial_speed_pots     = 3;
     cfg.initial_strength_pots  = 3;
     cfg.initial_food_items     = 64;
+    cfg.initial_food_level     = 20;
+    cfg.initial_saturation     = 14.4f;
+    return cfg;
+}
+
+// Full MCTiers Elytra Mace PvP Kit (No Rockets):
+// Prot IV Netherite Armor + Feather Falling IV + Elytra/Chestplate Swap,
+// Sharp V Netherite Sword & Axe, Density V + Wind Burst I Mace, Breach IV Mace,
+// 64 Wind Charges, 16 Ender Pearls, 16 Golden Apples, 2 Totems of Undying, Shield.
+inline SimConfig default_mace_config() {
+    SimConfig cfg = default_sword_config();
+    cfg.arena_half_x           = 24.0f;
+    cfg.arena_half_z           = 24.0f;
+    cfg.arena_height           = 40.0f;
+    cfg.max_ticks              = 3600; // 3 minutes @ 20 TPS
+    cfg.spawn_distance_min     = 10.0f;
+    cfg.spawn_distance_max     = 16.0f;
+    cfg.weapon_damage          = mc::NETHERITE_SWORD_DAMAGE + mc::SHARPNESS_V_BONUS; // 11.0f
+    cfg.weapon_attack_speed    = mc::DIAMOND_SWORD_ATTACK_SPEED;                     // 1.6f
+    cfg.armor_points           = mc::NETHERITE_ARMOR_FULL;                           // 20.0f
+    cfg.armor_toughness        = mc::NETHERITE_TOUGHNESS_FULL;                       // 12.0f
+    cfg.armor_kb_resistance    = mc::NETHERITE_KB_RES_FULL;                          // 0.4f
+    cfg.protection_epf         = mc::PROT_IV_FULL_EPF;                               // 16.0f
+    cfg.kit_id                 = mc::KIT_MACE;
+    cfg.enable_shield          = 1;
+    cfg.initial_arrows         = 0;
+    cfg.initial_heal_pots      = 0;
+    cfg.initial_speed_pots     = 0;
+    cfg.initial_strength_pots  = 0;
+    cfg.initial_food_items     = 16;   // 16 Golden Apples
+    cfg.initial_wind_charges   = 64;
+    cfg.initial_pearls         = 16;
+    cfg.initial_totems         = 2;
+    cfg.enable_elytra          = 1;
+    cfg.initial_wearing_elytra = 1;
+    cfg.feather_falling_epf    = mc::FEATHER_FALLING_IV_EPF;                         // 12.0f
     cfg.initial_food_level     = 20;
     cfg.initial_saturation     = 14.4f;
     return cfg;

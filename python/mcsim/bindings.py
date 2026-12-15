@@ -9,6 +9,7 @@ from typing import Optional
 KIT_SWORD  = 0
 KIT_AXE    = 1
 KIT_DIAPOT = 2
+KIT_MACE   = 3
 
 # Active Item-Use Modes
 USE_NONE     = 0
@@ -18,11 +19,13 @@ USE_CROSSBOW = 3
 USE_EAT      = 4
 
 # Projectile Kinds
-PROJ_NONE            = 0
-PROJ_ARROW           = 1
-PROJ_SPLASH_HEAL2    = 2
-PROJ_SPLASH_SPEED2   = 3
+PROJ_NONE             = 0
+PROJ_ARROW            = 1
+PROJ_SPLASH_HEAL2     = 2
+PROJ_SPLASH_SPEED2    = 3
 PROJ_SPLASH_STRENGTH2 = 4
+PROJ_WIND_CHARGE      = 5
+PROJ_ENDER_PEARL      = 6
 
 # Event flag bitmasks (mirrors mcsim/constants.hpp)
 FLAG_SWUNG           = 1 << 0
@@ -73,6 +76,12 @@ class SimConfig(ctypes.Structure):
         ("initial_speed_pots",     ctypes.c_int16),
         ("initial_strength_pots",  ctypes.c_int16),
         ("initial_food_items",     ctypes.c_int16),
+        ("initial_wind_charges",   ctypes.c_int16),
+        ("initial_pearls",         ctypes.c_int16),
+        ("initial_totems",         ctypes.c_int16),
+        ("enable_elytra",          ctypes.c_uint8),
+        ("initial_wearing_elytra", ctypes.c_uint8),
+        ("feather_falling_epf",    ctypes.c_float),
     ]
 
     @classmethod
@@ -94,6 +103,13 @@ class SimConfig(ctypes.Structure):
         lib = load_library()
         cfg = cls()
         lib.mcsim_diapot_config(ctypes.byref(cfg))
+        return cfg
+
+    @classmethod
+    def default_mace(cls) -> "SimConfig":
+        lib = load_library()
+        cfg = cls()
+        lib.mcsim_mace_config(ctypes.byref(cfg))
         return cfg
 
 
@@ -135,8 +151,21 @@ class PlayerState(ctypes.Structure):
         ("speed_pots",      ctypes.c_int16),
         ("strength_pots",   ctypes.c_int16),
         ("food_items",      ctypes.c_int16),
-        ("speed_ticks",     ctypes.c_int16),
-        ("strength_ticks",  ctypes.c_int16),
+        ("speed_ticks",      ctypes.c_int16),
+        ("strength_ticks",   ctypes.c_int16),
+        ("absorption",       ctypes.c_float),
+        ("ignore_fall_y",    ctypes.c_float),
+        ("regen_ticks",      ctypes.c_int16),
+        ("absorption_ticks", ctypes.c_int16),
+        ("wind_charges",     ctypes.c_int16),
+        ("pearls",           ctypes.c_int16),
+        ("totems",           ctypes.c_int16),
+        ("is_gliding",       ctypes.c_uint8),
+        ("wearing_elytra",   ctypes.c_uint8),
+        ("offhand_slot",     ctypes.c_uint8),
+        ("wind_charge_cd",   ctypes.c_uint8),
+        ("pearl_cd",         ctypes.c_uint8),
+        ("prev_jump",        ctypes.c_uint8),
     ]
 
 
@@ -225,6 +254,8 @@ def load_library() -> ctypes.CDLL:
     lib.mcsim_axe_config.restype      = None
     lib.mcsim_diapot_config.argtypes  = [ctypes.POINTER(SimConfig)]
     lib.mcsim_diapot_config.restype   = None
+    lib.mcsim_mace_config.argtypes    = [ctypes.POINTER(SimConfig)]
+    lib.mcsim_mace_config.restype     = None
 
     lib.mcsim_create.argtypes = [c_int32, ctypes.POINTER(SimConfig), c_int32]
     lib.mcsim_create.restype  = c_void_p

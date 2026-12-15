@@ -51,6 +51,12 @@ typedef struct MCSimConfigC {
     int16_t  initial_speed_pots;
     int16_t  initial_strength_pots;
     int16_t  initial_food_items;
+    int16_t  initial_wind_charges;
+    int16_t  initial_pearls;
+    int16_t  initial_totems;
+    uint8_t  enable_elytra;
+    uint8_t  initial_wearing_elytra;
+    float    feather_falling_epf;
 } MCSimConfigC;
 
 // Raw player state snapshot for inspection / visualizers / set_state
@@ -86,6 +92,19 @@ typedef struct MCSimPlayerStateC {
     int16_t food_items;
     int16_t speed_ticks;
     int16_t strength_ticks;
+    float   absorption;
+    float   ignore_fall_y;
+    int16_t regen_ticks;
+    int16_t absorption_ticks;
+    int16_t wind_charges;
+    int16_t pearls;
+    int16_t totems;
+    uint8_t is_gliding;
+    uint8_t wearing_elytra;
+    uint8_t offhand_slot;
+    uint8_t wind_charge_cd;
+    uint8_t pearl_cd;
+    uint8_t prev_jump;
 } MCSimPlayerStateC;
 
 // Active projectile snapshot for visualizers & inspection
@@ -108,6 +127,7 @@ MCSIM_API int32_t mcsim_max_projectiles(void);
 MCSIM_API void mcsim_default_config(MCSimConfigC* out_cfg);
 MCSIM_API void mcsim_axe_config(MCSimConfigC* out_cfg);
 MCSIM_API void mcsim_diapot_config(MCSimConfigC* out_cfg);
+MCSIM_API void mcsim_mace_config(MCSimConfigC* out_cfg);
 
 // Lifecycle
 MCSIM_API MCSimHandle* mcsim_create(int32_t num_envs, const MCSimConfigC* cfg, int32_t device_id);

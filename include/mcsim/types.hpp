@@ -13,10 +13,11 @@ struct PlayerAction {
     int8_t sprint;      // 0 or 1
     int8_t sneak;       // 0 or 1
     int8_t attack;      // 0 or 1 (left-click)
-    int8_t use_item;    // 0 or 1 (right-click: Shield / Bow / Crossbow / Throw Potion / Eat)
-    int8_t item_slot;   // -1 = keep slot, 0..4 = select hotbar slot
-    float  delta_yaw;   // Degrees added to yaw (clamped by config)
-    float  delta_pitch; // Degrees added to pitch (clamped to [-90, 90])
+    int8_t use_item;     // 0 or 1 (right-click: Shield / Bow / Crossbow / Potion / WindCharge / Pearl / Eat / Elytra Swap)
+    int8_t item_slot;    // -1 = keep slot, 0..7 = select hotbar slot
+    int8_t offhand_slot; // 0 = Shield, 1 = Totem (Mace kit)
+    float  delta_yaw;    // Degrees added to yaw (clamped by config)
+    float  delta_pitch;  // Degrees added to pitch (clamped to [-90, 90])
 };
 
 // Complete state of a single player (AoS representation used inside registers
@@ -56,6 +57,21 @@ struct PlayerState {
     int16_t  food_items;           // Remaining Golden Carrots
     int16_t  speed_ticks;          // Remaining Speed II effect duration (ticks)
     int16_t  strength_ticks;       // Remaining Strength II effect duration (ticks)
+
+    // ElyMace kit state (Elytra, Absorption, Regen, Wind Charges, Pearls, Totems)
+    float    absorption;           // Golden Apple (+4) / Totem (+8) absorption hearts
+    float    ignore_fall_y;        // Vanilla Wind Charge / Wind Burst safe-fall origin Y (-1e6 = inactive)
+    int16_t  regen_ticks;          // Remaining Regen II ticks (+1 HP every 25 ticks)
+    int16_t  absorption_ticks;     // Remaining absorption duration ticks
+    int16_t  wind_charges;         // Remaining Wind Charges
+    int16_t  pearls;               // Remaining Ender Pearls
+    int16_t  totems;               // Remaining Totems of Undying
+    uint8_t  is_gliding;           // 1 = actively fall-flying with Elytra
+    uint8_t  wearing_elytra;       // 1 = Elytra equipped, 0 = Netherite Chestplate equipped
+    uint8_t  offhand_slot;         // 0 = Shield, 1 = Totem of Undying
+    uint8_t  wind_charge_cd;       // Wind Charge cooldown (0..10)
+    uint8_t  pearl_cd;             // Ender Pearl cooldown (0..20)
+    uint8_t  prev_jump;            // Previous tick jump input (for rising-edge Elytra deploy)
 };
 
 // Active flying projectile (Arrow or Splash Potion)
@@ -120,6 +136,19 @@ struct ArenaSoA {
     int16_t*  food_items;
     int16_t*  speed_ticks;
     int16_t*  strength_ticks;
+    float*    absorption;
+    float*    ignore_fall_y;
+    int16_t*  regen_ticks;
+    int16_t*  absorption_ticks;
+    int16_t*  wind_charges;
+    int16_t*  pearls;
+    int16_t*  totems;
+    uint8_t*  is_gliding;
+    uint8_t*  wearing_elytra;
+    uint8_t*  offhand_slot;
+    uint8_t*  wind_charge_cd;
+    uint8_t*  pearl_cd;
+    uint8_t*  prev_jump;
 
     // Projectile pool arrays (length = MAX_PROJECTILES_PER_ARENA * num_envs)
     real_t*   proj_x;
@@ -184,6 +213,19 @@ MCSIM_HD PlayerState load_player(const ArenaSoA& soa, int32_t env_id, int32_t p)
     s.food_items      = soa.food_items[idx];
     s.speed_ticks     = soa.speed_ticks[idx];
     s.strength_ticks  = soa.strength_ticks[idx];
+    s.absorption      = soa.absorption[idx];
+    s.ignore_fall_y   = soa.ignore_fall_y[idx];
+    s.regen_ticks     = soa.regen_ticks[idx];
+    s.absorption_ticks= soa.absorption_ticks[idx];
+    s.wind_charges    = soa.wind_charges[idx];
+    s.pearls          = soa.pearls[idx];
+    s.totems          = soa.totems[idx];
+    s.is_gliding      = soa.is_gliding[idx];
+    s.wearing_elytra  = soa.wearing_elytra[idx];
+    s.offhand_slot    = soa.offhand_slot[idx];
+    s.wind_charge_cd  = soa.wind_charge_cd[idx];
+    s.pearl_cd        = soa.pearl_cd[idx];
+    s.prev_jump       = soa.prev_jump[idx];
     return s;
 }
 
@@ -225,6 +267,19 @@ MCSIM_HD void store_player(ArenaSoA& soa, int32_t env_id, int32_t p, const Playe
     soa.food_items[idx]      = s.food_items;
     soa.speed_ticks[idx]     = s.speed_ticks;
     soa.strength_ticks[idx]  = s.strength_ticks;
+    soa.absorption[idx]      = s.absorption;
+    soa.ignore_fall_y[idx]   = s.ignore_fall_y;
+    soa.regen_ticks[idx]     = s.regen_ticks;
+    soa.absorption_ticks[idx]= s.absorption_ticks;
+    soa.wind_charges[idx]    = s.wind_charges;
+    soa.pearls[idx]          = s.pearls;
+    soa.totems[idx]          = s.totems;
+    soa.is_gliding[idx]      = s.is_gliding;
+    soa.wearing_elytra[idx]  = s.wearing_elytra;
+    soa.offhand_slot[idx]    = s.offhand_slot;
+    soa.wind_charge_cd[idx]  = s.wind_charge_cd;
+    soa.pearl_cd[idx]        = s.pearl_cd;
+    soa.prev_jump[idx]       = s.prev_jump;
 }
 
 MCSIM_HD ProjectileState load_proj(const ArenaSoA& soa, int32_t env_id, int32_t k) {

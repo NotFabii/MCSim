@@ -59,11 +59,43 @@ MCSIM_HD void move_relative(PlayerState& p, float accel, float xxa, float zza) {
     p.vz += sz * c + sx * s;
 }
 
+// Helper: apply non-armor environmental damage (fall, kinetic wall crash, ender pearl)
+// with Absorption + Totem of Undying death protection.
+MCSIM_HD void apply_env_damage_with_totem(PlayerState& p, float dmg) {
+    if (dmg <= 0.0f || p.health <= 0.0f) return;
+    if (p.absorption > 0.0f) {
+        const float absorbed = min_f(p.absorption, dmg);
+        p.absorption -= absorbed;
+        dmg -= absorbed;
+    }
+    if (dmg > 0.0f) {
+        p.health = max_f(0.0f, p.health - dmg);
+        if (p.health <= 0.0f && p.offhand_slot == 1 && p.totems > 0) {
+            p.totems--;
+            p.health = 1.0f;
+            p.absorption = mc::TOTEM_ABSORPTION;
+            p.absorption_ticks = mc::TOTEM_ABSORPTION_TICKS;
+            p.regen_ticks = mc::TOTEM_REGEN_TICKS;
+            p.speed_ticks = 0;
+            p.strength_ticks = 0;
+            if (p.totems == 0) p.offhand_slot = 0;
+        }
+    }
+}
+
+// Effective protection EPF accounting for live Elytra vs Chestplate swap
+MCSIM_HD float effective_prot_epf(const PlayerState& p, const SimConfig& cfg) {
+    if (cfg.kit_id == mc::KIT_MACE && p.wearing_elytra) {
+        return mc::PROT_IV_ELYTRA_EPF;
+    }
+    return cfg.protection_epf;
+}
+
 // Exact Arena AABB Collision + restituteMovementAfterCollisions + checkFallDamage
 MCSIM_HD void move_and_collide_arena(PlayerState& p, const SimConfig& cfg) {
     const real_t hw = static_cast<real_t>(mc::PLAYER_HALF_WIDTH);
-    const real_t h  = static_cast<real_t>(p.is_crouching ? mc::PLAYER_HEIGHT_CROUCHING
-                                                         : mc::PLAYER_HEIGHT_STANDING);
+    const real_t h  = static_cast<real_t>(p.is_gliding ? 0.6f : (p.is_crouching ? mc::PLAYER_HEIGHT_CROUCHING
+                                                                                 : mc::PLAYER_HEIGHT_STANDING));
 
     const real_t min_x = -static_cast<real_t>(cfg.arena_half_x) + hw;
     const real_t max_x =  static_cast<real_t>(cfg.arena_half_x) - hw;
@@ -112,22 +144,43 @@ MCSIM_HD void move_and_collide_arena(PlayerState& p, const SimConfig& cfg) {
     p.horiz_collision = horiz_coll ? 1 : 0;
     p.on_ground       = on_ground_now ? 1 : 0;
 
-    // Fall distance & fall damage (Entity.checkFallDamage + LivingEntity.causeFallDamage)
+    // Fall distance & fall damage (Entity.checkFallDamage + LivingEntity.causeFallDamage + WindCharge impulse safety)
     if (on_ground_now) {
-        if (p.fall_distance > mc::SAFE_FALL_DISTANCE && cfg.enable_fall_damage) {
-            const float raw_fall = ceilf(p.fall_distance - mc::SAFE_FALL_DISTANCE);
+        p.is_gliding = 0;
+        float eff_fall = p.fall_distance;
+        // Vanilla currentImpulseImpactPos: Wind Charge / Wind Burst cancels fall damage at or above origin Y
+        if (p.ignore_fall_y > -1.0e5f) {
+            const float cur_y = static_cast<float>(p.y);
+            if (cur_y >= p.ignore_fall_y - 0.1f) {
+                eff_fall = 0.0f;
+            } else {
+                eff_fall = min_f(eff_fall, p.ignore_fall_y - cur_y);
+            }
+            p.ignore_fall_y = -1.0e6f;
+        }
+        if (eff_fall > mc::SAFE_FALL_DISTANCE && cfg.enable_fall_damage) {
+            const float raw_fall = ceilf(eff_fall - mc::SAFE_FALL_DISTANCE);
             if (raw_fall > 0.0f) {
                 float fall_dmg = raw_fall;
-                if (cfg.protection_epf > 0.0f) {
-                    const float epf = clamp_f(cfg.protection_epf, 0.0f, 20.0f);
-                    fall_dmg *= (1.0f - epf / 25.0f);
+                const float total_epf = clamp_f(effective_prot_epf(p, cfg) + cfg.feather_falling_epf, 0.0f, 20.0f);
+                if (total_epf > 0.0f) {
+                    fall_dmg *= (1.0f - total_epf / 25.0f);
                 }
-                p.health = max_f(0.0f, p.health - fall_dmg);
+                apply_env_damage_with_totem(p, fall_dmg);
             }
         }
         p.fall_distance = 0.0f;
     } else if (act_dy < real_t(0)) {
-        p.fall_distance -= static_cast<float>(act_dy);
+        if (p.is_gliding) {
+            // While gliding cleanly (vy > -0.5), vanilla keeps fallDistance minimal; steep dives still accumulate
+            if (act_dy < real_t(-0.5)) {
+                p.fall_distance -= static_cast<float>(act_dy);
+            } else {
+                p.fall_distance = min_f(p.fall_distance, 1.0f);
+            }
+        } else {
+            p.fall_distance -= static_cast<float>(act_dy);
+        }
     } else if (act_dy > real_t(0)) {
         p.fall_distance = 0.0f;
     }
@@ -156,13 +209,26 @@ MCSIM_HD void tick_player_movement(PlayerState& p, const PlayerAction& act, cons
     p.pitch = clamp_f(p.pitch + dpitch, -90.0f, 90.0f);
 
     // 2. Decrement per-tick timers (LivingEntity.baseTick + aiStep)
-    if (p.hurt_time > 0)       p.hurt_time--;
-    if (p.damage_cooldown > 0) p.damage_cooldown--;
-    if (p.no_jump_delay > 0)   p.no_jump_delay--;
-    if (p.shield_cooldown > 0) p.shield_cooldown--;
-    if (p.item_cooldown > 0)   p.item_cooldown--;
-    if (p.speed_ticks > 0)     p.speed_ticks--;
-    if (p.strength_ticks > 0)  p.strength_ticks--;
+    if (p.hurt_time > 0)        p.hurt_time--;
+    if (p.damage_cooldown > 0)  p.damage_cooldown--;
+    if (p.no_jump_delay > 0)    p.no_jump_delay--;
+    if (p.shield_cooldown > 0)  p.shield_cooldown--;
+    if (p.item_cooldown > 0)    p.item_cooldown--;
+    if (p.wind_charge_cd > 0)   p.wind_charge_cd--;
+    if (p.pearl_cd > 0)         p.pearl_cd--;
+    if (p.speed_ticks > 0)      p.speed_ticks--;
+    if (p.strength_ticks > 0)   p.strength_ticks--;
+    if (p.regen_ticks > 0) {
+        // Regen II heals +1.0 HP every 25 ticks (exact MobEffects.REGENERATION amplifier 1)
+        if ((p.regen_ticks % mc::REGEN_II_TICK_INTERVAL) == 0 && p.health > 0.0f && p.health < mc::MAX_HEALTH) {
+            p.health = min_f(mc::MAX_HEALTH, p.health + 1.0f);
+        }
+        p.regen_ticks--;
+    }
+    if (p.absorption_ticks > 0) {
+        p.absorption_ticks--;
+        if (p.absorption_ticks == 0) p.absorption = 0.0f;
+    }
 
     // 3. KeyboardInput.tick() -> normalized Vec2(strafe, forward)
     float move_x = static_cast<float>(act.strafe);  // +1 = left (A), -1 = right (D)
@@ -221,8 +287,17 @@ MCSIM_HD void tick_player_movement(PlayerState& p, const PlayerAction& act, cons
         p.vy = real_t(0);
     }
 
-    // 7. Jump (LivingEntity.aiStep + jumpFromGround)
-    if (act.jump != 0) {
+    // 7. Jump & Elytra Deployment (LocalPlayer.aiStep + tryToStartFallFlying)
+    const bool jump_pressed = (act.jump != 0);
+    const bool jump_rising  = jump_pressed && (p.prev_jump == 0);
+    p.prev_jump = jump_pressed ? 1 : 0;
+
+    if (jump_rising && cfg.enable_elytra && p.wearing_elytra && !p.on_ground && !p.is_gliding && p.vy < real_t(0)) {
+        p.is_gliding = 1;
+        p.is_sprinting = 0;
+    }
+
+    if (jump_pressed && !p.is_gliding) {
         if (p.on_ground && p.no_jump_delay == 0) {
             p.vy = max_r(static_cast<real_t>(mc::JUMP_STRENGTH), p.vy);
             if (p.is_sprinting) {
@@ -235,11 +310,67 @@ MCSIM_HD void tick_player_movement(PlayerState& p, const PlayerAction& act, cons
             }
             p.no_jump_delay = mc::JUMP_COOLDOWN_TICKS;
         }
-    } else {
+    } else if (!jump_pressed) {
         p.no_jump_delay = 0;
     }
 
-    // 8. LivingEntity.travelInAir -> handleRelativeFrictionAndCalculateMovement
+    // 8. Exact Vanilla Elytra Aerodynamics (LivingEntity.travelFallFlying + updateFallFlyingMovement)
+    if (p.is_gliding) {
+        if (!p.wearing_elytra || p.on_ground) {
+            p.is_gliding = 0;
+        } else {
+            const real_t old_vh = sqrt(p.vx * p.vx + p.vz * p.vz);
+            real_t lx, ly, lz;
+            calculate_view_vector(p.pitch, p.yaw, lx, ly, lz);
+            const float pitch_rad = p.pitch * mc::DEG_TO_RAD;
+            const real_t lh = sqrt(lx * lx + lz * lz);
+            const real_t vh = old_vh;
+            const real_t cp = static_cast<real_t>(cosf(pitch_rad));
+            const real_t cos2 = cp * cp;
+
+            // Gravity reduced by 75% * cos^2(pitch)
+            p.vy += static_cast<real_t>(mc::GRAVITY) * (real_t(-1.0) + cos2 * real_t(0.75));
+
+            // Downward velocity converts to forward thrust along look vector
+            if (p.vy < real_t(0) && lh > real_t(1e-6)) {
+                const real_t f = p.vy * real_t(-0.1) * cos2;
+                p.vx += lx * f / lh;
+                p.vy += f;
+                p.vz += lz * f / lh;
+            }
+            // Pitching up converts horizontal speed into vertical lift
+            if (pitch_rad < 0.0f && lh > real_t(1e-6)) {
+                const real_t f = vh * static_cast<real_t>(-sinf(pitch_rad)) * real_t(0.04);
+                p.vx += -lx * f / lh;
+                p.vy += f * real_t(3.2);
+                p.vz += -lz * f / lh;
+            }
+            // Steer horizontal velocity smoothly toward look heading
+            if (lh > real_t(1e-6)) {
+                p.vx += (lx / lh * vh - p.vx) * real_t(0.1);
+                p.vz += (lz / lh * vh - p.vz) * real_t(0.1);
+            }
+            // Aerodynamic drag (0.99, 0.98, 0.99)
+            p.vx *= real_t(0.99);
+            p.vy *= real_t(0.98);
+            p.vz *= real_t(0.99);
+
+            move_and_collide_arena(p, cfg);
+
+            // Exact handleFallFlyingCollisions: kinetic wall-crash damage
+            if (p.horiz_collision) {
+                const real_t new_vh = sqrt(p.vx * p.vx + p.vz * p.vz);
+                const float crash_dmg = static_cast<float>((old_vh - new_vh) * real_t(10.0) - real_t(3.0));
+                if (crash_dmg > 0.0f) {
+                    const float epf = clamp_f(effective_prot_epf(p, cfg), 0.0f, 20.0f);
+                    apply_env_damage_with_totem(p, crash_dmg * (1.0f - epf / 25.0f));
+                }
+            }
+            return;
+        }
+    }
+
+    // 8b. LivingEntity.travelInAir -> handleRelativeFrictionAndCalculateMovement
     // Speed II stacks multiplicatively (+40%) on ground movement speed (exact ADD_MULTIPLIED_TOTAL)
     const bool was_on_ground = (p.on_ground != 0);
     const float block_friction = was_on_ground ? mc::DEFAULT_BLOCK_FRICTION : 1.0f;

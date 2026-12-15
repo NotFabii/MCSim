@@ -90,10 +90,11 @@ __device__ __forceinline__ mcsim::PlayerAction decode_action(const int8_t* disc,
     out.sprint      = d[3];
     out.sneak       = d[4];
     out.attack      = d[5];
-    out.use_item    = d[6];
-    out.item_slot   = d[7];
-    out.delta_yaw   = a[0];
-    out.delta_pitch = a[1];
+    out.use_item     = d[6];
+    out.item_slot    = d[7];
+    out.offhand_slot = d[8];
+    out.delta_yaw    = a[0];
+    out.delta_pitch  = a[1];
     return out;
 }
 
@@ -161,6 +162,19 @@ __global__ void kernel_pack_states(mcsim::ArenaSoA soa,
         o.food_items      = s.food_items;
         o.speed_ticks     = s.speed_ticks;
         o.strength_ticks  = s.strength_ticks;
+        o.absorption      = s.absorption;
+        o.ignore_fall_y   = s.ignore_fall_y;
+        o.regen_ticks     = s.regen_ticks;
+        o.absorption_ticks= s.absorption_ticks;
+        o.wind_charges    = s.wind_charges;
+        o.pearls          = s.pearls;
+        o.totems          = s.totems;
+        o.is_gliding      = s.is_gliding;
+        o.wearing_elytra  = s.wearing_elytra;
+        o.offhand_slot    = s.offhand_slot;
+        o.wind_charge_cd  = s.wind_charge_cd;
+        o.pearl_cd        = s.pearl_cd;
+        o.prev_jump       = s.prev_jump;
     }
     if (ticks_out) {
         ticks_out[env_id] = soa.tick_count[env_id];
@@ -212,6 +226,19 @@ __global__ void kernel_unpack_states(mcsim::ArenaSoA soa,
         s.food_items      = in.food_items;
         s.speed_ticks     = in.speed_ticks;
         s.strength_ticks  = in.strength_ticks;
+        s.absorption      = in.absorption;
+        s.ignore_fall_y   = in.ignore_fall_y;
+        s.regen_ticks     = in.regen_ticks;
+        s.absorption_ticks= in.absorption_ticks;
+        s.wind_charges    = in.wind_charges;
+        s.pearls          = in.pearls;
+        s.totems          = in.totems;
+        s.is_gliding      = in.is_gliding;
+        s.wearing_elytra  = in.wearing_elytra;
+        s.offhand_slot    = in.offhand_slot;
+        s.wind_charge_cd  = in.wind_charge_cd;
+        s.pearl_cd        = in.pearl_cd;
+        s.prev_jump       = in.prev_jump;
         mcsim::store_player(soa, env_id, p, s);
     }
     if (ticks_in) {
@@ -292,6 +319,12 @@ void mcsim_diapot_config(MCSimConfigC* out_cfg) {
     std::memcpy(out_cfg, &cfg, sizeof(cfg));
 }
 
+void mcsim_mace_config(MCSimConfigC* out_cfg) {
+    if (!out_cfg) return;
+    mcsim::SimConfig cfg = mcsim::default_mace_config();
+    std::memcpy(out_cfg, &cfg, sizeof(cfg));
+}
+
 MCSimHandle* mcsim_create(int32_t num_envs, const MCSimConfigC* cfg, int32_t device_id) {
     if (num_envs <= 0) return nullptr;
     if (cudaSetDevice(device_id) != cudaSuccess) return nullptr;
@@ -350,6 +383,19 @@ MCSimHandle* mcsim_create(int32_t num_envs, const MCSimConfigC* cfg, int32_t dev
     ok = ok && alloc_dev(h->soa.food_items, np);
     ok = ok && alloc_dev(h->soa.speed_ticks, np);
     ok = ok && alloc_dev(h->soa.strength_ticks, np);
+    ok = ok && alloc_dev(h->soa.absorption, np);
+    ok = ok && alloc_dev(h->soa.ignore_fall_y, np);
+    ok = ok && alloc_dev(h->soa.regen_ticks, np);
+    ok = ok && alloc_dev(h->soa.absorption_ticks, np);
+    ok = ok && alloc_dev(h->soa.wind_charges, np);
+    ok = ok && alloc_dev(h->soa.pearls, np);
+    ok = ok && alloc_dev(h->soa.totems, np);
+    ok = ok && alloc_dev(h->soa.is_gliding, np);
+    ok = ok && alloc_dev(h->soa.wearing_elytra, np);
+    ok = ok && alloc_dev(h->soa.offhand_slot, np);
+    ok = ok && alloc_dev(h->soa.wind_charge_cd, np);
+    ok = ok && alloc_dev(h->soa.pearl_cd, np);
+    ok = ok && alloc_dev(h->soa.prev_jump, np);
 
     ok = ok && alloc_dev(h->soa.proj_x, npr);
     ok = ok && alloc_dev(h->soa.proj_y, npr);
@@ -400,7 +446,11 @@ void mcsim_destroy(MCSimHandle* h) {
     cudaFree(h->soa.item_cooldown);   cudaFree(h->soa.use_ticks);       cudaFree(h->soa.shield_cooldown);
     cudaFree(h->soa.arrows);          cudaFree(h->soa.heal_pots);       cudaFree(h->soa.speed_pots);
     cudaFree(h->soa.strength_pots);   cudaFree(h->soa.food_items);      cudaFree(h->soa.speed_ticks);
-    cudaFree(h->soa.strength_ticks);
+    cudaFree(h->soa.strength_ticks);  cudaFree(h->soa.absorption);      cudaFree(h->soa.ignore_fall_y);
+    cudaFree(h->soa.regen_ticks);     cudaFree(h->soa.absorption_ticks);cudaFree(h->soa.wind_charges);
+    cudaFree(h->soa.pearls);          cudaFree(h->soa.totems);          cudaFree(h->soa.is_gliding);
+    cudaFree(h->soa.wearing_elytra);  cudaFree(h->soa.offhand_slot);    cudaFree(h->soa.wind_charge_cd);
+    cudaFree(h->soa.pearl_cd);        cudaFree(h->soa.prev_jump);
 
     cudaFree(h->soa.proj_x);          cudaFree(h->soa.proj_y);          cudaFree(h->soa.proj_z);
     cudaFree(h->soa.proj_vx);         cudaFree(h->soa.proj_vy);         cudaFree(h->soa.proj_vz);
