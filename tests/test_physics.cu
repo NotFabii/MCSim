@@ -281,6 +281,9 @@ static void test_cpu_vs_gpu_parity() {
     std::vector<uint8_t> og(N*2), sp(N*2), cr(N*2), hc(N*2), ds(N);
     std::vector<uint8_t> ss(N*2), uk(N*2), xl(N*2), ic(N*2);
     std::vector<int16_t> ut(N*2), sc(N*2), ar(N*2), hp_p(N*2), sp_p(N*2), st_p(N*2), fi(N*2), spd_t(N*2), str_t(N*2);
+    std::vector<float> absp(N*2), ify(N*2);
+    std::vector<int16_t> rt(N*2), at_t(N*2), wc(N*2), prl(N*2), tot(N*2);
+    std::vector<uint8_t> ig(N*2), we(N*2), oh(N*2), wcd(N*2), pcd(N*2), pj(N*2);
     constexpr int32_t MP = mcsim::mc::MAX_PROJECTILES_PER_ARENA;
     std::vector<mcsim::real_t> px(N*MP), py(N*MP), pz(N*MP), pvx(N*MP), pvy(N*MP), pvz(N*MP);
     std::vector<uint8_t> po(N*MP), pk(N*MP), pc(N*MP);
@@ -304,6 +307,12 @@ static void test_cpu_vs_gpu_parity() {
     cpu.speed_pots = sp_p.data(); cpu.strength_pots = st_p.data();
     cpu.food_items = fi.data(); cpu.speed_ticks = spd_t.data();
     cpu.strength_ticks = str_t.data();
+    cpu.absorption = absp.data(); cpu.ignore_fall_y = ify.data();
+    cpu.regen_ticks = rt.data(); cpu.absorption_ticks = at_t.data();
+    cpu.wind_charges = wc.data(); cpu.pearls = prl.data(); cpu.totems = tot.data();
+    cpu.is_gliding = ig.data(); cpu.wearing_elytra = we.data();
+    cpu.offhand_slot = oh.data(); cpu.wind_charge_cd = wcd.data();
+    cpu.pearl_cd = pcd.data(); cpu.prev_jump = pj.data();
     cpu.proj_x = px.data(); cpu.proj_y = py.data(); cpu.proj_z = pz.data();
     cpu.proj_vx = pvx.data(); cpu.proj_vy = pvy.data(); cpu.proj_vz = pvz.data();
     cpu.proj_owner = po.data(); cpu.proj_kind = pk.data();
@@ -357,6 +366,7 @@ static void test_cpu_vs_gpu_parity() {
                 d[5] = static_cast<int8_t>((step % 13 == 0) ? 1 : 0);
                 d[6] = 0;
                 d[7] = -1;
+                d[8] = -1;
                 a[0] = static_cast<float>(static_cast<int>((r >> 8) & 15ULL) - 7) * 0.5f;
                 a[1] = 0.0f;
             }
@@ -373,7 +383,7 @@ static void test_cpu_vs_gpu_parity() {
                 float*  a = act_aim.data()  + slot * mcsim::mc::AIM_ACTION_DIM;
                 out.forward = d[0]; out.strafe = d[1]; out.jump = d[2];
                 out.sprint = d[3]; out.sneak = d[4]; out.attack = d[5];
-                out.use_item = d[6]; out.item_slot = d[7];
+                out.use_item = d[6]; out.item_slot = d[7]; out.offhand_slot = d[8];
                 out.delta_yaw = a[0]; out.delta_pitch = a[1];
             };
             load_a(e * 2 + 0, a0);
@@ -532,6 +542,132 @@ static void test_diapot_kit_potions_prot4_sharp5() {
                 actual, p0.health, speed2_mps);
 }
 
+static void test_mace_kit_elytra_smash_windcharge_totem() {
+    auto cfg = mcsim::default_mace_config();
+
+    // 1. Wind Charge launch + fall-damage cancellation
+    mcsim::ProjectileState projs[mcsim::mc::MAX_PROJECTILES_PER_ARENA]{};
+    auto p0 = make_player(0, 0, 0, 0, 88.0f);
+    auto p1 = make_player(0, 0, 12.0f, 180, 0);
+    p0.wind_charges = 64; p0.wearing_elytra = 1; p0.ignore_fall_y = -1.0e6f;
+    p1.wearing_elytra = 0; p1.totems = 2; p1.offhand_slot = 1; p1.ignore_fall_y = -1.0e6f;
+    mcsim::PlayerAction wc_act{}; wc_act.item_slot = 4; wc_act.use_item = 1; wc_act.jump = 1;
+    mcsim::StepEvent e0{}, e1{};
+    mcsim::tick_item_use_and_slots(p0, 0, wc_act, cfg, projs, e0);
+    CHECK(p0.wind_charges == 63, "Throwing Wind Charge decrements count");
+    uint64_t rng = 99ULL;
+    for (int t = 0; t < 10; ++t) {
+        mcsim::tick_projectiles(projs, p0, p1, e0, e1, cfg, rng);
+        if (projs[0].kind == mcsim::mc::PROJ_NONE) break;
+    }
+    CHECK(p0.vy > 0.65f, "Wind Charge under feet launches player strongly upward");
+
+    // 2. Elytra glide aerodynamics: deploy on rising-edge jump while falling & sustain horizontal glide
+    auto fly = make_player(0, 20.0f, 0, 0, 10.0f);
+    fly.on_ground = 0; fly.vy = -0.2f; fly.wearing_elytra = 1; fly.prev_jump = 0; fly.ignore_fall_y = -1.0e6f;
+    mcsim::PlayerAction deploy{}; deploy.jump = 1;
+    mcsim::tick_player_movement(fly, deploy, cfg);
+    CHECK(fly.is_gliding == 1, "Rising-edge jump while falling with Elytra starts gliding");
+    mcsim::PlayerAction glide{};
+    for (int t = 0; t < 35; ++t) mcsim::tick_player_movement(fly, glide, cfg);
+    CHECK(fly.is_gliding == 1 && fly.vz > 0.4f && fly.y > 10.0f, "Elytra glide converts descent into forward speed");
+
+    // 3. Density V + Wind Burst I Mace Smash -> pops Totem of Undying on fatal nuke + bounces attacker!
+    auto att = make_player(0, 1.0f, 9.8f, 0, 35.0f);
+    att.on_ground = 0; att.fall_distance = 22.0f; att.is_gliding = 0; att.selected_slot = 2; // Density V Mace
+    att.attack_ticker = 40; att.wearing_elytra = 0; att.ignore_fall_y = -1.0e6f;
+    auto def = make_player(0, 0.0f, 12.0f, 180, 0);
+    def.wearing_elytra = 0; def.totems = 2; def.offhand_slot = 1; def.health = 20.0f; def.ignore_fall_y = -1.0e6f;
+    mcsim::PlayerAction smash{}; smash.attack = 1;
+    e0 = {}; e1 = {};
+    mcsim::resolve_attack(att, def, smash, cfg, rng, e0, e1);
+    CHECK((e0.flags & mcsim::mc::FLAG_LANDED_HIT) != 0, "Density V Mace smash must land");
+    CHECK(def.totems == 1 && def.health == 1.0f && def.absorption >= 7.9f, "Fatal Density V smash must pop Totem!");
+    CHECK(att.fall_distance == 0.0f && att.vy >= 0.80f, "Wind Burst I must reset fall distance and bounce attacker!");
+
+    // 4. Breach IV Mace bypasses 60% armor vs Prot IV Netherite
+    float normal_dmg = mcsim::compute_damage_after_armor_and_prot(20.0f, def, cfg, 1.0f);
+    float breach_dmg = mcsim::compute_damage_after_armor_and_prot(20.0f, def, cfg, mcsim::mc::MACE_BREACH_IV_ARMOR_MULT);
+    CHECK(breach_dmg > normal_dmg * 1.9f, "Breach IV must deal ~2x+ more damage through Prot IV Netherite");
+
+    // 5. Mid-air Wind Charge regression test: firing downward while falling MUST NOT self-detonate mid-air!
+    mcsim::ProjectileState air_projs[mcsim::mc::MAX_PROJECTILES_PER_ARENA]{};
+    auto air_p = make_player(0, 20.0f, 0, 0, 88.0f);
+    air_p.on_ground = 0; air_p.vy = -1.2f; air_p.wind_charges = 10; air_p.ignore_fall_y = -1.0e6f;
+    auto far_opp = make_player(0, 0.0f, 20.0f, 180, 0);
+    mcsim::PlayerAction fire_down{}; fire_down.item_slot = 4; fire_down.use_item = 1;
+    mcsim::PlayerAction idle_act{};
+    e0 = {}; e1 = {};
+    mcsim::tick_item_use_and_slots(air_p, 0, fire_down, cfg, air_projs, e0);
+    CHECK(air_projs[0].kind == mcsim::mc::PROJ_WIND_CHARGE, "Mid-air Wind Charge spawned");
+    for (int t = 0; t < 10; ++t) {
+        mcsim::tick_player_movement(air_p, idle_act, cfg);
+        mcsim::tick_projectiles(air_projs, air_p, far_opp, e0, e1, cfg, rng);
+        if (air_projs[0].kind == mcsim::mc::PROJ_NONE) break;
+    }
+    CHECK(air_p.vy < -0.5f && air_p.y > 5.0f, "Mid-air Wind Charge must NOT explode on thrower's hitbox or launch mid-air!");
+    CHECK(air_projs[0].kind == mcsim::mc::PROJ_NONE, "Downward Wind Charge must travel to floor y=0 and detonate there");
+
+    std::printf("[PASS] test_mace_kit_elytra_smash_windcharge_totem (wc_vy=%.2f, glide_vz=%.2f, smash_dmg=%.1f, totem_left=%d, breach=%.2f vs %.2f, air_vy=%.2f)\n",
+                static_cast<float>(p0.vy), static_cast<float>(fly.vz), e0.damage_dealt, def.totems, breach_dmg, normal_dmg, static_cast<float>(air_p.vy));
+}
+
+static void test_mace_crit_after_smash_and_attribute_swapping() {
+    auto cfg = mcsim::default_mace_config();
+    cfg.enable_natural_regen = 0;
+    uint64_t rng = 777ULL;
+
+    // 1. Exact MC 26.4 Crit-After-Smash: (base + smash_bonus) * 1.5x when full cooldown + falling + not sprinting!
+    // Fall = 6.0m with Density V Mace: smash_bonus = (12 + 2*3) + 2.5*6 = 33.0
+    // Full-CD crit raw = (6.0 + 33.0) * 1.5 = 58.50 vs 0%-CD spam raw = 6.0*(0.2 + 0.015^2*0.8) + 33.0 = 34.201
+    auto att_full = make_player(0, 1.0f, 0.0f, 0, 20.0f);
+    att_full.on_ground = 0; att_full.fall_distance = 6.0f; att_full.is_gliding = 0;
+    att_full.selected_slot = 2; att_full.attack_ticker = 40; // full CD
+    auto def_full = make_player(0, 0.0f, 2.0f, 180, 0);
+    def_full.wearing_elytra = 0; def_full.totems = 0; def_full.health = 20.0f;
+    mcsim::PlayerAction swing{}; swing.attack = 1;
+    mcsim::StepEvent ea{}, eb{};
+    mcsim::resolve_attack(att_full, def_full, swing, 2, cfg, rng, ea, eb);
+    float expected_crit_hp = mcsim::compute_damage_after_armor_and_prot(58.5f, def_full, cfg, 1.0f);
+    CHECK_NEAR(ea.damage_dealt, expected_crit_hp, 1e-4f, "Full-CD Crit Mace Smash must apply 1.5x to (base + smash)!");
+
+    auto att_spam = make_player(0, 1.0f, 0.0f, 0, 20.0f);
+    att_spam.on_ground = 0; att_spam.fall_distance = 6.0f; att_spam.is_gliding = 0;
+    att_spam.selected_slot = 2; att_spam.attack_ticker = 0; // 0%-CD spam
+    auto def_spam = make_player(0, 0.0f, 2.0f, 180, 0);
+    def_spam.wearing_elytra = 0; def_spam.totems = 0; def_spam.health = 20.0f;
+    ea = {}; eb = {};
+    mcsim::resolve_attack(att_spam, def_spam, swing, 2, cfg, rng, ea, eb);
+    CHECK(expected_crit_hp > ea.damage_dealt * 1.9f, "Full-CD Crit Smash must deal massively more post-armor HP than 0%-CD spam!");
+
+    // 2. Exact MC 26.4 Sharpness V linear scaling & post-crit addition (Sharp V Netherite Sword: base=8.0, ench=3.0)
+    // Full-CD crit raw = 8.0 * 1.5 + 3.0 * 1.0 = 15.0 (NOT 11.0 * 1.5 = 16.5!)
+    auto sw_att = make_player(0, 1.0f, 0.0f, 0, 20.0f);
+    sw_att.on_ground = 0; sw_att.fall_distance = 0.5f; sw_att.selected_slot = 0; sw_att.attack_ticker = 20;
+    auto sw_def = make_player(0, 0.0f, 2.0f, 180, 0);
+    sw_def.wearing_elytra = 0; sw_def.totems = 0; sw_def.health = 20.0f;
+    ea = {}; eb = {};
+    mcsim::resolve_attack(sw_att, sw_def, swing, 0, cfg, rng, ea, eb);
+    float expected_sharp_crit = mcsim::compute_damage_after_armor_and_prot(15.0f, sw_def, cfg, 1.0f);
+    CHECK_NEAR(ea.damage_dealt, expected_sharp_crit, 1e-4f, "Sharpness V must NOT be multiplied by 1.5x crit (8*1.5 + 3 = 15.0)!");
+
+    // 3. Exact MC 26.4 Same-Tick Attribute Swapping (Sword 1.6 atk_spd charged -> swap to Breach IV Mace + attack in same tick!)
+    // Uses Sword's base_dmg=8.0 & atk_spd=1.6 (scale=1.0 at 14 ticks!) with Breach IV's 0.4x armor effectiveness!
+    auto swap_att = make_player(0, 0.0f, 0.0f, 0, 0.0f);
+    swap_att.selected_slot = 3; // newly swapped to Breach IV Mace
+    swap_att.attack_ticker = 14; // full charge for Sword (delay=12.5t), only 43% for Mace (delay=33.3t)!
+    auto swap_def = make_player(0, 0.0f, 2.0f, 180, 0);
+    swap_def.wearing_elytra = 0; swap_def.totems = 0; swap_def.health = 20.0f;
+    ea = {}; eb = {};
+    mcsim::resolve_attack(swap_att, swap_def, swing, 0 /* prev_slot = Sword */, cfg, rng, ea, eb);
+    float expected_attr_swap = mcsim::compute_damage_after_armor_and_prot(8.0f, swap_def, cfg, mcsim::mc::MACE_BREACH_IV_ARMOR_MULT);
+    CHECK_NEAR(ea.damage_dealt, expected_attr_swap, 1e-4f, "Same-tick Sword->Breach Mace attribute swap must use Sword 8.0 full-charge + Breach IV!");
+
+    std::printf("[PASS] test_mace_crit_after_smash_and_attribute_swapping (crit_smash=%.2f vs spam=%.2f HP, sharp5_crit=%.2f, attr_swap=%.2f HP)\n",
+                expected_crit_hp, ea.damage_dealt > 0 ? mcsim::compute_damage_after_armor_and_prot(34.201f, def_spam, cfg, 1.0f) : 0.0f,
+                expected_sharp_crit, expected_attr_swap);
+}
+
 int main() {
     test_walk_and_sprint_speed();
     test_jump_arc_and_sprint_jump();
@@ -540,6 +676,8 @@ int main() {
     test_reach_raycast();
     test_axe_kit_shield_bow_crossbow();
     test_diapot_kit_potions_prot4_sharp5();
+    test_mace_kit_elytra_smash_windcharge_totem();
+    test_mace_crit_after_smash_and_attribute_swapping();
     test_cpu_vs_gpu_parity();
     std::printf("\nALL MCSIM PHYSICS & CUDA PARITY TESTS PASSED!\n");
     return 0;

@@ -24,7 +24,12 @@ $OutLib = Join-Path $BuildDir "mcsim_cuda.lib"
 $OutBench = Join-Path $BuildDir "mcsim_benchmark.exe"
 $OutTest = Join-Path $BuildDir "mcsim_test_physics.exe"
 
-$Flags = "-O3 --use_fast_math -std=c++17 -arch=$Arch -I`"$Inc`" -Xcompiler `"/MD /O2 /EHsc`""
+$ArchFlags = if ($Arch -eq "fat") {
+    "-gencode arch=compute_89,code=sm_89 -gencode arch=compute_120,code=sm_120 --cudart static"
+} else {
+    "-arch=$Arch --cudart static"
+}
+$Flags = "-O3 --use_fast_math -std=c++17 $ArchFlags -I`"$Inc`" -Xcompiler `"/MD /O2 /EHsc`""
 
 $BatPath = Join-Path $BuildDir "_build.bat"
 $BatContent = @"

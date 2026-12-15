@@ -22,8 +22,8 @@ def test_ctypes_smoke() -> None:
     obs_dim = lib.mcsim_obs_dim()
     disc_dim = lib.mcsim_discrete_action_dim()
     aim_dim = lib.mcsim_aim_action_dim()
-    assert obs_dim == 76, f"Expected obs_dim=76, got {obs_dim}"
-    assert disc_dim == 8, f"Expected disc_dim=8, got {disc_dim}"
+    assert obs_dim == 108, f"Expected obs_dim=108, got {obs_dim}"
+    assert disc_dim == 9, f"Expected disc_dim=9, got {disc_dim}"
     assert aim_dim == 2
 
     cfg = SimConfig.default_sword()
@@ -87,7 +87,7 @@ def test_ctypes_smoke() -> None:
 def test_numpy_all_kits() -> None:
     try:
         import numpy as np
-        from mcsim.scripted_bots import scripted_axe_policy, scripted_diapot_policy, scripted_wtap_policy
+        from mcsim.scripted_bots import scripted_axe_policy, scripted_diapot_policy, scripted_mace_policy, scripted_wtap_policy
     except ImportError:
         print("[SKIP] test_numpy_all_kits (numpy not installed)")
         return
@@ -96,13 +96,14 @@ def test_numpy_all_kits() -> None:
         ("Sword",  SimConfig.default_sword,  scripted_wtap_policy),
         ("Axe",    SimConfig.default_axe,    scripted_axe_policy),
         ("DiaPot", SimConfig.default_diapot, scripted_diapot_policy),
+        ("Mace",   SimConfig.default_mace,   scripted_mace_policy),
     ]:
         cfg = cfg_fn()
         cfg.seed = 1337
         cfg.max_ticks = 800
         with MCSim(num_envs=128, config=cfg) as sim:
             obs = sim.reset_numpy()
-            assert obs.shape == (128, 2, 76)
+            assert obs.shape == (128, 2, 108)
             assert np.all(np.isfinite(obs))
 
             total_hits = 0
@@ -123,13 +124,13 @@ def test_numpy_all_kits() -> None:
             states, ticks = sim.get_states()
             projs = sim.get_projectiles()
             assert len(states) == 256
-            assert len(projs) == 128 * 4
+            assert len(projs) == 128 * 6
             assert ticks.shape == (128,)
             sim.set_states(states, ticks)
 
             assert total_hits > 100, f"{name}: expected >100 hits, got {total_hits}"
-            if name in ("Axe", "DiaPot"):
-                assert total_special > 50, f"{name}: expected >50 shield/potion events, got {total_special}"
+            if name in ("Axe", "DiaPot", "Mace"):
+                assert total_special > 50, f"{name}: expected >50 kit special events, got {total_special}"
             print(
                 f"[PASS] test_numpy_{name.lower()}: 128 envs x 350 ticks -> "
                 f"hits={total_hits}, special={total_special}, kills={total_kills}, dmg={total_dmg:.1f} HP"

@@ -73,6 +73,21 @@ MCSIM_HD void reset_arena_impl(ArenaSoA& soa, int32_t env_id, const SimConfig& c
     p0.speed_ticks     = 0;
     p0.strength_ticks  = 0;
 
+    // ElyMace kit defaults
+    p0.absorption       = 0.0f;
+    p0.ignore_fall_y    = -1.0e6f;
+    p0.regen_ticks      = 0;
+    p0.absorption_ticks = 0;
+    p0.wind_charges     = cfg.initial_wind_charges;
+    p0.pearls           = cfg.initial_pearls;
+    p0.totems           = cfg.initial_totems;
+    p0.is_gliding       = 0;
+    p0.wearing_elytra   = cfg.initial_wearing_elytra;
+    p0.offhand_slot     = (cfg.kit_id == mc::KIT_MACE && cfg.initial_totems > 0) ? 1 : 0;
+    p0.wind_charge_cd   = 0;
+    p0.pearl_cd         = 0;
+    p0.prev_jump        = 0;
+
     PlayerState p1 = p0;
     p1.x   = static_cast<real_t>(-cx);
     p1.z   = static_cast<real_t>(-cz);
@@ -294,6 +309,80 @@ MCSIM_HD void write_player_obs(const PlayerState& self,
         for (int i = 66; i <= 74; ++i) out[i] = 0.0f;
     }
     out[75] = static_cast<float>(cfg.kit_id) * 0.5f;
+
+    // 76..95: ElyMace state (20 floats; 0..43 Sword & 0..75 Axe/DiaPot remain 100% bit-identical!)
+    const bool self_can_smash = (self.fall_distance > mc::MACE_SMASH_FALL_THRESHOLD && self.is_gliding == 0);
+    const bool opp_can_smash  = (opp.fall_distance > mc::MACE_SMASH_FALL_THRESHOLD && opp.is_gliding == 0);
+    out[76] = static_cast<float>(self.is_gliding);
+    out[77] = static_cast<float>(self.wearing_elytra);
+    out[78] = static_cast<float>(self.offhand_slot);
+    out[79] = clamp_f(self.absorption / 8.0f, 0.0f, 1.5f);
+    out[80] = clamp_f(static_cast<float>(self.regen_ticks) / static_cast<float>(mc::TOTEM_REGEN_TICKS), 0.0f, 1.0f);
+    out[81] = clamp_f(static_cast<float>(self.wind_charges) / 64.0f, 0.0f, 1.5f);
+    out[82] = clamp_f(static_cast<float>(self.pearls) / 16.0f, 0.0f, 1.5f);
+    out[83] = clamp_f(static_cast<float>(self.food_items) / 16.0f, 0.0f, 4.0f);
+    out[84] = clamp_f(static_cast<float>(self.totems) / 2.0f, 0.0f, 2.0f);
+    out[85] = static_cast<float>(self.wind_charge_cd) / static_cast<float>(mc::WIND_CHARGE_COOLDOWN);
+    out[86] = static_cast<float>(self.pearl_cd) / static_cast<float>(mc::PEARL_COOLDOWN);
+    out[87] = self_can_smash ? 1.0f : 0.0f;
+    out[88] = static_cast<float>(opp.is_gliding);
+    out[89] = static_cast<float>(opp.wearing_elytra);
+    out[90] = static_cast<float>(opp.offhand_slot);
+    out[91] = clamp_f(opp.absorption / 8.0f, 0.0f, 1.5f);
+    out[92] = clamp_f(static_cast<float>(opp.totems) / 2.0f, 0.0f, 2.0f);
+    out[93] = clamp_f(opp.fall_distance / 16.0f, 0.0f, 2.0f);
+    out[94] = opp_can_smash ? 1.0f : 0.0f;
+    float proj_ext = 0.0f;
+    if (best_k >= 0) {
+        if (projs[best_k].kind == mc::PROJ_WIND_CHARGE) proj_ext = 1.0f;
+        else if (projs[best_k].kind == mc::PROJ_ENDER_PEARL) proj_ext = -1.0f;
+    }
+    out[95] = proj_ext;
+
+    // 96..107: Dedicated Own & Opponent Ender Pearl tracking + exact altitudes (12 floats)
+    // Never overwritten by closer Wind Charges — unlocks Pearl Catching & Elytra Dive-Bombing!
+    int32_t own_prl = -1, opp_prl = -1;
+    if (projs && cfg.kit_id == mc::KIT_MACE) {
+        for (int32_t k = 0; k < mc::MAX_PROJECTILES_PER_ARENA; ++k) {
+            if (projs[k].kind != mc::PROJ_ENDER_PEARL) continue;
+            if (projs[k].owner == self_id) {
+                if (own_prl < 0 || projs[k].age > projs[own_prl].age) own_prl = k;
+            } else {
+                if (opp_prl < 0 || projs[k].age > projs[opp_prl].age) opp_prl = k;
+            }
+        }
+    }
+    if (own_prl >= 0) {
+        const ProjectileState& pr = projs[own_prl];
+        const float px = static_cast<float>(pr.x - self.x);
+        const float py = static_cast<float>(pr.y);
+        const float pz = static_cast<float>(pr.z - self.z);
+        const float dxo = static_cast<float>(pr.x - opp.x);
+        const float dyo = static_cast<float>(pr.y - opp.y);
+        const float dzo = static_cast<float>(pr.z - opp.z);
+        out[96]  = 1.0f;
+        out[97]  = clamp_f((px * fwd_x + pz * fwd_z) * 0.05f, -3.0f, 3.0f);
+        out[98]  = clamp_f(py * 0.05f, 0.0f, 3.0f);
+        out[99]  = clamp_f((px * rgt_x + pz * rgt_z) * 0.05f, -3.0f, 3.0f);
+        out[100] = clamp_f(static_cast<float>(pr.vy), -3.0f, 3.0f);
+        out[101] = clamp_f(sqrtf(dxo * dxo + dyo * dyo + dzo * dzo) * 0.05f, 0.0f, 4.0f);
+    } else {
+        for (int i = 96; i <= 101; ++i) out[i] = 0.0f;
+    }
+    if (opp_prl >= 0) {
+        const ProjectileState& pr = projs[opp_prl];
+        const float px = static_cast<float>(pr.x - self.x);
+        const float py = static_cast<float>(pr.y);
+        const float pz = static_cast<float>(pr.z - self.z);
+        out[102] = 1.0f;
+        out[103] = clamp_f((px * fwd_x + pz * fwd_z) * 0.05f, -3.0f, 3.0f);
+        out[104] = clamp_f(py * 0.05f, 0.0f, 3.0f);
+        out[105] = clamp_f((px * rgt_x + pz * rgt_z) * 0.05f, -3.0f, 3.0f);
+    } else {
+        for (int i = 102; i <= 105; ++i) out[i] = 0.0f;
+    }
+    out[106] = clamp_f(static_cast<float>(self.y) * 0.05f, 0.0f, 3.0f);
+    out[107] = clamp_f(static_cast<float>(opp.y) * 0.05f, 0.0f, 3.0f);
 }
 
 // Execute one full 20-TPS tick for a single arena `env_id`
@@ -321,6 +410,10 @@ MCSIM_HD void step_arena_impl(ArenaSoA& soa,
     StepEvent evt0{0.0f, 0.0f, 0};
     StepEvent evt1{0.0f, 0.0f, 0};
 
+    // Remember previously ticked mainhand slots for exact MC 26.4 LivingEntity.detectEquipmentUpdates
+    const uint8_t prev_slot0 = p0.selected_slot;
+    const uint8_t prev_slot1 = p1.selected_slot;
+
     // 1. Item slot selection & right-click item use (before movement so using slows speed!)
     tick_item_use_and_slots(p0, 0, act0, cfg, projs, evt0);
     tick_item_use_and_slots(p1, 1, act1, cfg, projs, evt1);
@@ -339,11 +432,11 @@ MCSIM_HD void step_arena_impl(ArenaSoA& soa,
     }
 
     if (p0_first) {
-        resolve_attack(p0, p1, act0, cfg, rng, evt0, evt1);
-        resolve_attack(p1, p0, act1, cfg, rng, evt1, evt0);
+        resolve_attack(p0, p1, act0, prev_slot0, cfg, rng, evt0, evt1);
+        resolve_attack(p1, p0, act1, prev_slot1, cfg, rng, evt1, evt0);
     } else {
-        resolve_attack(p1, p0, act1, cfg, rng, evt1, evt0);
-        resolve_attack(p0, p1, act0, cfg, rng, evt0, evt1);
+        resolve_attack(p1, p0, act1, prev_slot1, cfg, rng, evt1, evt0);
+        resolve_attack(p0, p1, act0, prev_slot0, cfg, rng, evt0, evt1);
     }
 
     // 5. Projectiles (Arrows & Splash Potions)
@@ -351,9 +444,17 @@ MCSIM_HD void step_arena_impl(ArenaSoA& soa,
         tick_projectiles(projs, p0, p1, evt0, evt1, cfg, rng);
     }
 
-    // 6. End-of-tick: increment attack strength ticker & tick FoodData
-    p0.attack_ticker++;
-    p1.attack_ticker++;
+    // 6. End-of-tick: Player.tick() mainhand change detection (`resetAttackStrengthTicker`) & FoodData
+    if (p0.selected_slot != prev_slot0) {
+        p0.attack_ticker = 0;
+    } else {
+        p0.attack_ticker++;
+    }
+    if (p1.selected_slot != prev_slot1) {
+        p1.attack_ticker = 0;
+    } else {
+        p1.attack_ticker++;
+    }
     tick_food_and_regen(p0, cfg);
     tick_food_and_regen(p1, cfg);
 
@@ -361,6 +462,16 @@ MCSIM_HD void step_arena_impl(ArenaSoA& soa,
     uint8_t done = mc::DONE_RUNNING;
     if (p0.health <= 0.0f || p1.health <= 0.0f) {
         done = mc::DONE_TERMINATED;
+        // Environmental deaths (fall damage, Elytra wall crash, Ender Pearl self-damage)
+        // must always set FLAG_DIED on the dead player and FLAG_KILLED_OPPONENT on the survivor.
+        if (p0.health <= 0.0f) {
+            evt0.flags |= mc::FLAG_DIED;
+            if (p1.health > 0.0f) evt1.flags |= mc::FLAG_KILLED_OPPONENT;
+        }
+        if (p1.health <= 0.0f) {
+            evt1.flags |= mc::FLAG_DIED;
+            if (p0.health > 0.0f) evt0.flags |= mc::FLAG_KILLED_OPPONENT;
+        }
     } else if (next_tick >= cfg.max_ticks) {
         done = mc::DONE_TRUNCATED;
     }
