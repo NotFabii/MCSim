@@ -1,5 +1,6 @@
 # Build artifacts
 build/
+build_sm120/
 *.dll
 *.so
 *.dylib
@@ -23,3 +24,10 @@ dist/
 .idea/
 .DS_Store
 Thumbs.db
+
+# World-mode generated tool dumps / Java builds / viewer HTMLs
+tools/java_build/
+build_sm120/
+tools/*.class
+tools/*.html
+tools/mc263_dump.json

@@ -11,9 +11,11 @@ if(NOT DEFINED CMAKE_CUDA_ARCHITECTURES)
 endif()
 
 option(MCSIM_USE_FP64 "Compile simulation physics with FP64 instead of FP32" OFF)
+option(MCSIM_BUILD_WORLD "Build Mode 2 Full-World CUDA-Port (mccuda)" ON)
 option(MCSIM_BUILD_TESTS "Build physics & CUDA parity test suite" ON)
 option(MCSIM_BUILD_BENCHMARK "Build CUDA throughput benchmark" ON)
 
+# Mode 1: Minimal PvP Arena Engine (mcsim_cuda)
 add_library(mcsim_cuda SHARED src/mcsim_cuda.cu)
 target_include_directories(mcsim_cuda PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
 target_compile_options(mcsim_cuda PRIVATE
@@ -39,4 +41,37 @@ if(MCSIM_BUILD_BENCHMARK)
     target_compile_options(mcsim_benchmark PRIVATE
         $<$<COMPILE_LANGUAGE:CUDA>:--use_fast_math -O3>
     )
+endif()
+
+# Mode 2: Full-World CUDA-Port Engine (mccuda)
+if(MCSIM_BUILD_WORLD)
+    add_library(mccuda SHARED
+        src/world/generated_registries.cpp
+        src/world/worldgen_noiserouter.cu
+        src/world/mccuda.cu
+    )
+    target_include_directories(mccuda PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
+    target_compile_definitions(mccuda PRIVATE MCCUDA_BUILD_DLL)
+    target_compile_options(mccuda PRIVATE
+        $<$<COMPILE_LANGUAGE:CUDA>:-O3 --expt-relaxed-constexpr>
+    )
+    set_source_files_properties(src/world/mccuda.cu PROPERTIES COMPILE_OPTIONS "--use_fast_math")
+    set_source_files_properties(src/world/worldgen_noiserouter.cu PROPERTIES COMPILE_OPTIONS "-O2")
+
+    if(MCSIM_BUILD_TESTS)
+        add_executable(mccuda_test tests/test_world.cu)
+        target_link_libraries(mccuda_test PRIVATE mccuda)
+        target_compile_options(mccuda_test PRIVATE
+            $<$<COMPILE_LANGUAGE:CUDA>:-O3 --expt-relaxed-constexpr>
+        )
+        add_test(NAME world_cuda_port COMMAND mccuda_test)
+    endif()
+
+    if(MCSIM_BUILD_BENCHMARK)
+        add_executable(mccuda_bench src/world/benchmark_world.cu)
+        target_link_libraries(mccuda_bench PRIVATE mccuda)
+        target_compile_options(mccuda_bench PRIVATE
+            $<$<COMPILE_LANGUAGE:CUDA>:-O3 --expt-relaxed-constexpr>
+        )
+    endif()
 endif()

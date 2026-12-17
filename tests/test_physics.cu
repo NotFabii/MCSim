@@ -284,6 +284,7 @@ static void test_cpu_vs_gpu_parity() {
     std::vector<float> absp(N*2), ify(N*2);
     std::vector<int16_t> rt(N*2), at_t(N*2), wc(N*2), prl(N*2), tot(N*2);
     std::vector<uint8_t> ig(N*2), we(N*2), oh(N*2), wcd(N*2), pcd(N*2), pj(N*2);
+    std::vector<int16_t> fw(N*2);
     constexpr int32_t MP = mcsim::mc::MAX_PROJECTILES_PER_ARENA;
     std::vector<mcsim::real_t> px(N*MP), py(N*MP), pz(N*MP), pvx(N*MP), pvy(N*MP), pvz(N*MP);
     std::vector<uint8_t> po(N*MP), pk(N*MP), pc(N*MP);
@@ -313,6 +314,7 @@ static void test_cpu_vs_gpu_parity() {
     cpu.is_gliding = ig.data(); cpu.wearing_elytra = we.data();
     cpu.offhand_slot = oh.data(); cpu.wind_charge_cd = wcd.data();
     cpu.pearl_cd = pcd.data(); cpu.prev_jump = pj.data();
+    cpu.firework_ticks = fw.data();
     cpu.proj_x = px.data(); cpu.proj_y = py.data(); cpu.proj_z = pz.data();
     cpu.proj_vx = pvx.data(); cpu.proj_vy = pvy.data(); cpu.proj_vz = pvz.data();
     cpu.proj_owner = po.data(); cpu.proj_kind = pk.data();
@@ -668,6 +670,69 @@ static void test_mace_crit_after_smash_and_attribute_swapping() {
                 expected_sharp_crit, expected_attr_swap);
 }
 
+static void test_stun_showcase_firework_wb2_dummy() {
+    MCSimConfigC cfg_c{};
+    mcsim_stun_showcase_config(&cfg_c);
+    CHECK(cfg_c.shield_disable_ticks == 10, "Showcase shield disable must be 10 ticks (0.5s)");
+    CHECK(cfg_c.wind_burst_level == 2, "Showcase Wind Burst must be level 2");
+    CHECK(cfg_c.enable_fireworks == 1, "Showcase fireworks must be enabled");
+    CHECK(cfg_c.static_shield_dummy == 1, "Showcase static shield dummy must be enabled");
+
+    auto cfg = mcsim::default_stun_showcase_config();
+    uint64_t rng = 1234ULL;
+
+    // 1. Firework Duration 3 Elytra climb
+    mcsim::ProjectileState projs[mcsim::mc::MAX_PROJECTILES_PER_ARENA]{};
+    auto p = make_player(0, 5.0f, 12.0f, 180.0f, -55.0f);
+    p.on_ground = 0; p.wearing_elytra = 1; p.is_gliding = 1; p.wind_charges = 64;
+    mcsim::PlayerAction fw_act{}; fw_act.item_slot = 4; fw_act.use_item = 1;
+    mcsim::StepEvent e0{}, e1{};
+    mcsim::tick_item_use_and_slots(p, 0, fw_act, cfg, projs, e0);
+    CHECK(p.firework_ticks == mcsim::mc::FIREWORK_DURATION_3_TICKS, "Duration-3 firework sets 44 boost ticks");
+    mcsim::PlayerAction glide_act{}; glide_act.item_slot = 4;
+    for (int t = 0; t < 44; ++t) {
+        mcsim::tick_player_movement(p, glide_act, cfg);
+    }
+    CHECK(p.y > 30.0f && p.firework_ticks == 0, "Duration-3 firework must climb high (>30m) and burn out at 44 ticks");
+
+    // 2. 0.5s (10-tick) Axe Shield Disable + Wind Burst II Mace Smash
+    auto att = make_player(0, 1.0f, 2.0f, 180.0f, 25.0f);
+    att.on_ground = 0; att.fall_distance = 18.0f; att.is_gliding = 0; att.wearing_elytra = 0;
+    att.selected_slot = 1; att.attack_ticker = 40; // Axe
+    auto dummy = make_player(0, 0.0f, 0.0f, 0.0f, 0.0f);
+    dummy.wearing_elytra = 0; dummy.offhand_slot = 0;
+    dummy.use_kind = mcsim::mc::USE_SHIELD; dummy.use_ticks = mcsim::mc::SHIELD_RAISE_DELAY_TICKS;
+    mcsim::PlayerAction atk{}; atk.attack = 1;
+    e0 = {}; e1 = {};
+    mcsim::resolve_attack(att, dummy, atk, 1, cfg, rng, e0, e1);
+    CHECK(dummy.shield_cooldown == 10, "Axe must disable showcase dummy shield for exactly 10 ticks (0.5s)");
+
+    // Next tick: swap to Density V + Wind Burst II Mace and smash!
+    att.selected_slot = 2; att.attack_ticker = 40;
+    e0 = {}; e1 = {};
+    mcsim::resolve_attack(att, dummy, atk, 2, cfg, rng, e0, e1);
+    CHECK((e0.flags & mcsim::mc::FLAG_LANDED_HIT) != 0, "Wind Burst II Mace smash must land after shield disable");
+    CHECK(att.vy >= 1.50f && att.fall_distance == 0.0f, "Wind Burst II must launch attacker strongly upward (vy >= 1.50)!");
+
+    // 3. GPU Static Shield Dummy stays immobile at (0,0,0), faces P0, and stays immortal
+    MCSimHandle* sim = mcsim_create(4, &cfg_c, 0);
+    CHECK(sim != nullptr, "mcsim_create showcase succeeded");
+    std::vector<int8_t> ad(4 * 2 * mcsim::mc::DISCRETE_ACTION_DIM, 0);
+    std::vector<float>  aa(4 * 2 * mcsim::mc::AIM_ACTION_DIM, 0.0f);
+    for (int step = 0; step < 30; ++step) {
+        CHECK(mcsim_step_host(sim, ad.data(), aa.data(), nullptr, nullptr, nullptr, nullptr, nullptr) == 0, "showcase step");
+    }
+    std::vector<MCSimPlayerStateC> st(8);
+    CHECK(mcsim_get_states_host(sim, st.data(), nullptr) == 0, "showcase get_states");
+    CHECK_NEAR(st[1].x, 0.0f, 1e-4f, "Static dummy X anchored at 0");
+    CHECK_NEAR(st[1].z, 0.0f, 1e-4f, "Static dummy Z anchored at 0");
+    CHECK(st[1].use_kind == mcsim::mc::USE_SHIELD && st[1].use_ticks >= 5, "Static dummy holds shield raised");
+    mcsim_destroy(sim);
+
+    std::printf("[PASS] test_stun_showcase_firework_wb2_dummy (fw_climb_y=%.1f, shield_cd=%d, wb2_vy=%.2f)\n",
+                static_cast<float>(p.y), dummy.shield_cooldown, static_cast<float>(att.vy));
+}
+
 int main() {
     test_walk_and_sprint_speed();
     test_jump_arc_and_sprint_jump();
@@ -678,6 +743,7 @@ int main() {
     test_diapot_kit_potions_prot4_sharp5();
     test_mace_kit_elytra_smash_windcharge_totem();
     test_mace_crit_after_smash_and_attribute_swapping();
+    test_stun_showcase_firework_wb2_dummy();
     test_cpu_vs_gpu_parity();
     std::printf("\nALL MCSIM PHYSICS & CUDA PARITY TESTS PASSED!\n");
     return 0;

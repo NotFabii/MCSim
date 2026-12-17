@@ -175,6 +175,7 @@ __global__ void kernel_pack_states(mcsim::ArenaSoA soa,
         o.wind_charge_cd  = s.wind_charge_cd;
         o.pearl_cd        = s.pearl_cd;
         o.prev_jump       = s.prev_jump;
+        o.firework_ticks  = s.firework_ticks;
     }
     if (ticks_out) {
         ticks_out[env_id] = soa.tick_count[env_id];
@@ -239,6 +240,7 @@ __global__ void kernel_unpack_states(mcsim::ArenaSoA soa,
         s.wind_charge_cd  = in.wind_charge_cd;
         s.pearl_cd        = in.pearl_cd;
         s.prev_jump       = in.prev_jump;
+        s.firework_ticks  = in.firework_ticks;
         mcsim::store_player(soa, env_id, p, s);
     }
     if (ticks_in) {
@@ -325,6 +327,12 @@ void mcsim_mace_config(MCSimConfigC* out_cfg) {
     std::memcpy(out_cfg, &cfg, sizeof(cfg));
 }
 
+void mcsim_stun_showcase_config(MCSimConfigC* out_cfg) {
+    if (!out_cfg) return;
+    mcsim::SimConfig cfg = mcsim::default_stun_showcase_config();
+    std::memcpy(out_cfg, &cfg, sizeof(cfg));
+}
+
 MCSimHandle* mcsim_create(int32_t num_envs, const MCSimConfigC* cfg, int32_t device_id) {
     if (num_envs <= 0) return nullptr;
     if (cudaSetDevice(device_id) != cudaSuccess) return nullptr;
@@ -396,6 +404,7 @@ MCSimHandle* mcsim_create(int32_t num_envs, const MCSimConfigC* cfg, int32_t dev
     ok = ok && alloc_dev(h->soa.wind_charge_cd, np);
     ok = ok && alloc_dev(h->soa.pearl_cd, np);
     ok = ok && alloc_dev(h->soa.prev_jump, np);
+    ok = ok && alloc_dev(h->soa.firework_ticks, np);
 
     ok = ok && alloc_dev(h->soa.proj_x, npr);
     ok = ok && alloc_dev(h->soa.proj_y, npr);
@@ -450,7 +459,7 @@ void mcsim_destroy(MCSimHandle* h) {
     cudaFree(h->soa.regen_ticks);     cudaFree(h->soa.absorption_ticks);cudaFree(h->soa.wind_charges);
     cudaFree(h->soa.pearls);          cudaFree(h->soa.totems);          cudaFree(h->soa.is_gliding);
     cudaFree(h->soa.wearing_elytra);  cudaFree(h->soa.offhand_slot);    cudaFree(h->soa.wind_charge_cd);
-    cudaFree(h->soa.pearl_cd);        cudaFree(h->soa.prev_jump);
+    cudaFree(h->soa.pearl_cd);        cudaFree(h->soa.prev_jump);       cudaFree(h->soa.firework_ticks);
 
     cudaFree(h->soa.proj_x);          cudaFree(h->soa.proj_y);          cudaFree(h->soa.proj_z);
     cudaFree(h->soa.proj_vx);         cudaFree(h->soa.proj_vy);         cudaFree(h->soa.proj_vz);

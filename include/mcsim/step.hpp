@@ -87,11 +87,37 @@ MCSIM_HD void reset_arena_impl(ArenaSoA& soa, int32_t env_id, const SimConfig& c
     p0.wind_charge_cd   = 0;
     p0.pearl_cd         = 0;
     p0.prev_jump        = 0;
+    p0.firework_ticks   = 0;
 
     PlayerState p1 = p0;
-    p1.x   = static_cast<real_t>(-cx);
-    p1.z   = static_cast<real_t>(-cz);
-    p1.yaw = wrap_degrees(yaw1_base + noise1);
+    if (cfg.static_shield_dummy) {
+        const float dummy_dist = min_f(dist, max_f(2.0f, max_r));
+        const float p0x = cosf(angle) * dummy_dist;
+        const float p0z = sinf(angle) * dummy_dist;
+        p0.x   = static_cast<real_t>(p0x);
+        p0.z   = static_cast<real_t>(p0z);
+        p0.yaw = wrap_degrees(atan2f(-(-p0x), -p0z) * (180.0f / mc::PI_F) + noise0);
+
+        p1.x               = real_t(0);
+        p1.y               = real_t(0);
+        p1.z               = real_t(0);
+        p1.yaw             = wrap_degrees(atan2f(-p0x, p0z) * (180.0f / mc::PI_F));
+        p1.pitch           = 0.0f;
+        p1.wearing_elytra  = 0;
+        p1.is_gliding      = 0;
+        p1.selected_slot   = 0;
+        p1.offhand_slot    = 0;
+        p1.use_kind        = mc::USE_SHIELD;
+        p1.use_ticks       = mc::SHIELD_RAISE_DELAY_TICKS;
+        p1.wind_charges    = 0;
+        p1.pearls          = 0;
+        p1.totems          = 0;
+        p1.food_items      = 0;
+    } else {
+        p1.x   = static_cast<real_t>(-cx);
+        p1.z   = static_cast<real_t>(-cz);
+        p1.yaw = wrap_degrees(yaw1_base + noise1);
+    }
 
     store_player(soa, env_id, 0, p0);
     store_player(soa, env_id, 1, p1);
@@ -262,7 +288,8 @@ MCSIM_HD void write_player_obs(const PlayerState& self,
     out[57] = (opp.use_kind != mc::USE_NONE) ? 1.0f : 0.0f;
     out[58] = normalized_use_progress(opp);
     out[59] = opp_blocking ? 1.0f : 0.0f;
-    out[60] = static_cast<float>(opp.shield_cooldown) / static_cast<float>(mc::SHIELD_DISABLE_TICKS);
+    const float shield_cd_denom = static_cast<float>((cfg.shield_disable_ticks > 0) ? cfg.shield_disable_ticks : mc::SHIELD_DISABLE_TICKS);
+    out[60] = static_cast<float>(opp.shield_cooldown) / shield_cd_denom;
     out[61] = static_cast<float>(opp.crossbow_loaded);
     out[62] = static_cast<float>(opp.arrows) / 6.0f;
     out[63] = static_cast<float>(opp.heal_pots) / 28.0f;
@@ -322,7 +349,9 @@ MCSIM_HD void write_player_obs(const PlayerState& self,
     out[82] = clamp_f(static_cast<float>(self.pearls) / 16.0f, 0.0f, 1.5f);
     out[83] = clamp_f(static_cast<float>(self.food_items) / 16.0f, 0.0f, 4.0f);
     out[84] = clamp_f(static_cast<float>(self.totems) / 2.0f, 0.0f, 2.0f);
-    out[85] = static_cast<float>(self.wind_charge_cd) / static_cast<float>(mc::WIND_CHARGE_COOLDOWN);
+    out[85] = cfg.enable_fireworks
+        ? clamp_f(static_cast<float>(self.firework_ticks) / static_cast<float>(mc::FIREWORK_DURATION_3_TICKS), 0.0f, 1.0f)
+        : (static_cast<float>(self.wind_charge_cd) / static_cast<float>(mc::WIND_CHARGE_COOLDOWN));
     out[86] = static_cast<float>(self.pearl_cd) / static_cast<float>(mc::PEARL_COOLDOWN);
     out[87] = self_can_smash ? 1.0f : 0.0f;
     out[88] = static_cast<float>(opp.is_gliding);
@@ -414,13 +443,31 @@ MCSIM_HD void step_arena_impl(ArenaSoA& soa,
     const uint8_t prev_slot0 = p0.selected_slot;
     const uint8_t prev_slot1 = p1.selected_slot;
 
+    // Static Shield Dummy override: P1 stays immobile at (0,0,0), auto-faces P0, always raises Shield
+    PlayerAction eff_act1 = act1;
+    if (cfg.static_shield_dummy) {
+        eff_act1 = PlayerAction{};
+        eff_act1.use_item     = 1;
+        eff_act1.item_slot    = 0;
+        eff_act1.offhand_slot = 0;
+
+        const float ddx = static_cast<float>(p0.x - p1.x);
+        const float ddz = static_cast<float>(p0.z - p1.z);
+        const float ddh = sqrtf(ddx * ddx + ddz * ddz);
+        if (ddh > 1e-4f) {
+            p1.yaw = wrap_degrees(atan2f(-ddx, ddz) * (180.0f / mc::PI_F));
+        }
+        const float ddy = static_cast<float>(p0.y + real_t(0.9) - (p1.y + real_t(1.62)));
+        p1.pitch = clamp_f(-atan2f(ddy, max_f(ddh, 1e-4f)) * (180.0f / mc::PI_F), -45.0f, 45.0f);
+    }
+
     // 1. Item slot selection & right-click item use (before movement so using slows speed!)
     tick_item_use_and_slots(p0, 0, act0, cfg, projs, evt0);
-    tick_item_use_and_slots(p1, 1, act1, cfg, projs, evt1);
+    tick_item_use_and_slots(p1, 1, eff_act1, cfg, projs, evt1);
 
     // 2. Movement physics for both players
     tick_player_movement(p0, act0, cfg);
-    tick_player_movement(p1, act1, cfg);
+    tick_player_movement(p1, eff_act1, cfg);
 
     // 3. Player-player entity collision pushing
     resolve_entity_push(p0, p1, cfg);
@@ -433,9 +480,9 @@ MCSIM_HD void step_arena_impl(ArenaSoA& soa,
 
     if (p0_first) {
         resolve_attack(p0, p1, act0, prev_slot0, cfg, rng, evt0, evt1);
-        resolve_attack(p1, p0, act1, prev_slot1, cfg, rng, evt1, evt0);
+        resolve_attack(p1, p0, eff_act1, prev_slot1, cfg, rng, evt1, evt0);
     } else {
-        resolve_attack(p1, p0, act1, prev_slot1, cfg, rng, evt1, evt0);
+        resolve_attack(p1, p0, eff_act1, prev_slot1, cfg, rng, evt1, evt0);
         resolve_attack(p0, p1, act0, prev_slot0, cfg, rng, evt0, evt1);
     }
 
@@ -457,6 +504,24 @@ MCSIM_HD void step_arena_impl(ArenaSoA& soa,
     }
     tick_food_and_regen(p0, cfg);
     tick_food_and_regen(p1, cfg);
+
+    if (cfg.static_shield_dummy) {
+        // Keep dummy anchored at origin and immortal so showcase loops run continuously
+        p1.x              = real_t(0);
+        p1.y              = real_t(0);
+        p1.z              = real_t(0);
+        p1.vx             = real_t(0);
+        p1.vy             = real_t(0);
+        p1.vz             = real_t(0);
+        p1.on_ground      = 1;
+        p1.fall_distance  = 0.0f;
+        p1.is_gliding     = 0;
+        p1.wearing_elytra = 0;
+        p1.health         = mc::MAX_HEALTH;
+        p1.food_level     = mc::DEFAULT_FOOD_LEVEL;
+        p1.saturation     = cfg.initial_saturation;
+        evt1.flags &= static_cast<uint8_t>(~mc::FLAG_DIED);
+    }
 
     const int32_t next_tick = soa.tick_count[env_id] + 1;
     uint8_t done = mc::DONE_RUNNING;

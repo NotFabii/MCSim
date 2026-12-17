@@ -57,6 +57,10 @@ typedef struct MCSimConfigC {
     uint8_t  enable_elytra;
     uint8_t  initial_wearing_elytra;
     float    feather_falling_epf;
+    int16_t  shield_disable_ticks;
+    uint8_t  wind_burst_level;
+    uint8_t  enable_fireworks;
+    uint8_t  static_shield_dummy;
 } MCSimConfigC;
 
 // Raw player state snapshot for inspection / visualizers / set_state
@@ -105,6 +109,7 @@ typedef struct MCSimPlayerStateC {
     uint8_t wind_charge_cd;
     uint8_t pearl_cd;
     uint8_t prev_jump;
+    int16_t firework_ticks;
 } MCSimPlayerStateC;
 
 // Active projectile snapshot for visualizers & inspection
@@ -128,6 +133,7 @@ MCSIM_API void mcsim_default_config(MCSimConfigC* out_cfg);
 MCSIM_API void mcsim_axe_config(MCSimConfigC* out_cfg);
 MCSIM_API void mcsim_diapot_config(MCSimConfigC* out_cfg);
 MCSIM_API void mcsim_mace_config(MCSimConfigC* out_cfg);
+MCSIM_API void mcsim_stun_showcase_config(MCSimConfigC* out_cfg);
 
 // Lifecycle
 MCSIM_API MCSimHandle* mcsim_create(int32_t num_envs, const MCSimConfigC* cfg, int32_t device_id);

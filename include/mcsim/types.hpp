@@ -72,6 +72,7 @@ struct PlayerState {
     uint8_t  wind_charge_cd;       // Wind Charge cooldown (0..10)
     uint8_t  pearl_cd;             // Ender Pearl cooldown (0..20)
     uint8_t  prev_jump;            // Previous tick jump input (for rising-edge Elytra deploy)
+    int16_t  firework_ticks;       // Remaining Firework Rocket Elytra boost ticks (0..44)
 };
 
 // Active flying projectile (Arrow or Splash Potion)
@@ -149,6 +150,7 @@ struct ArenaSoA {
     uint8_t*  wind_charge_cd;
     uint8_t*  pearl_cd;
     uint8_t*  prev_jump;
+    int16_t*  firework_ticks;
 
     // Projectile pool arrays (length = MAX_PROJECTILES_PER_ARENA * num_envs)
     real_t*   proj_x;
@@ -226,6 +228,7 @@ MCSIM_HD PlayerState load_player(const ArenaSoA& soa, int32_t env_id, int32_t p)
     s.wind_charge_cd  = soa.wind_charge_cd[idx];
     s.pearl_cd        = soa.pearl_cd[idx];
     s.prev_jump       = soa.prev_jump[idx];
+    s.firework_ticks  = soa.firework_ticks[idx];
     return s;
 }
 
@@ -280,6 +283,7 @@ MCSIM_HD void store_player(ArenaSoA& soa, int32_t env_id, int32_t p, const Playe
     soa.wind_charge_cd[idx]  = s.wind_charge_cd;
     soa.pearl_cd[idx]        = s.pearl_cd;
     soa.prev_jump[idx]       = s.prev_jump;
+    soa.firework_ticks[idx]  = s.firework_ticks;
 }
 
 MCSIM_HD ProjectileState load_proj(const ArenaSoA& soa, int32_t env_id, int32_t k) {

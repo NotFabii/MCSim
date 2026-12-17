@@ -1,0 +1,24 @@
+[build-system]
+requires = ["setuptools>=68.0", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "mcsim"
+version = "0.5.0"
+description = "Two-Mode CUDA-Accelerated Minecraft Simulator (PvP Arenas + Full-World MC 26.3 CUDA-Port)"
+readme = "README.md"
+license = { file = "LICENSE" }
+requires-python = ">=3.10"
+dependencies = [
+    "numpy>=1.24",
+]
+
+[project.optional-dependencies]
+torch = ["torch>=2.2"]
+
+[tool.setuptools.packages.find]
+where = ["python"]
+include = ["mcsim*"]
+
+[tool.setuptools.package-data]
+mcsim = ["*.dll", "*.so", "*.dylib"]

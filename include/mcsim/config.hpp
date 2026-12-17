@@ -56,6 +56,10 @@ struct SimConfig {
     uint8_t enable_elytra;          // 1 = Elytra flight + Chestplate swap enabled (Mace kit)
     uint8_t initial_wearing_elytra; // 1 = Start wearing Elytra (0 = Chestplate)
     float   feather_falling_epf;    // 12.0f for Feather Falling IV boots (Mace kit)
+    int16_t shield_disable_ticks;   // Axe shield disable duration in ticks (100 = 5.0s vanilla, 10 = 0.5s fast)
+    uint8_t wind_burst_level;       // 1 = Wind Burst I, 2 = Wind Burst II
+    uint8_t enable_fireworks;       // 1 = Slot 4 ignites Flight Duration 3 Firework Rockets while gliding
+    uint8_t static_shield_dummy;    // 1 = P1 is an immobile, auto-facing, immortal shield dummy at (0,0,0)
 };
 
 inline SimConfig default_sword_config() {
@@ -101,6 +105,10 @@ inline SimConfig default_sword_config() {
     cfg.enable_elytra          = 0;
     cfg.initial_wearing_elytra = 0;
     cfg.feather_falling_epf    = 0.0f;
+    cfg.shield_disable_ticks   = mc::SHIELD_DISABLE_TICKS;
+    cfg.wind_burst_level       = 1;
+    cfg.enable_fireworks       = 0;
+    cfg.static_shield_dummy    = 0;
     return cfg;
 }
 
@@ -123,6 +131,10 @@ inline SimConfig default_axe_config() {
     cfg.enable_elytra          = 0;
     cfg.initial_wearing_elytra = 0;
     cfg.feather_falling_epf    = 0.0f;
+    cfg.shield_disable_ticks   = mc::SHIELD_DISABLE_TICKS;
+    cfg.wind_burst_level       = 1;
+    cfg.enable_fireworks       = 0;
+    cfg.static_shield_dummy    = 0;
     return cfg;
 }
 
@@ -180,6 +192,32 @@ inline SimConfig default_mace_config() {
     cfg.feather_falling_epf    = mc::FEATHER_FALLING_IV_EPF;                         // 12.0f
     cfg.initial_food_level     = 20;
     cfg.initial_saturation     = 14.4f;
+    return cfg;
+}
+
+// Stun Slam Showcase Arena:
+// P0: Elytra + Chestplate Swap, Flight Duration 3 Firework Rockets (Slot 4),
+//     Netherite Axe (Slot 1), Density V + Wind Burst II Mace (Slot 2).
+// P1: Static immortal dummy at (0,0,0) continuously holding Shield facing P0 (0.5s / 10-tick disable).
+inline SimConfig default_stun_showcase_config() {
+    SimConfig cfg = default_mace_config();
+    cfg.arena_half_x           = 32.0f;
+    cfg.arena_half_z           = 32.0f;
+    cfg.arena_height           = 64.0f;
+    cfg.max_ticks              = 1600; // 80s @ 20 TPS
+    cfg.spawn_distance_min     = 10.0f;
+    cfg.spawn_distance_max     = 16.0f;
+    cfg.spawn_yaw_noise_deg    = 10.0f;
+    cfg.initial_food_items     = 0;
+    cfg.initial_wind_charges   = 64;   // 64 Flight Duration 3 Firework Rockets (auto-replenished)
+    cfg.initial_pearls         = 0;
+    cfg.initial_totems         = 0;
+    cfg.enable_elytra          = 1;
+    cfg.initial_wearing_elytra = 1;
+    cfg.shield_disable_ticks   = 10;   // 0.5s shield disable for fast repeat cycles
+    cfg.wind_burst_level       = 2;    // Wind Burst II (~14-block bounce)
+    cfg.enable_fireworks       = 1;    // Slot 4 = Firework Rocket (Flight Duration 3)
+    cfg.static_shield_dummy    = 1;    // P1 = Static auto-facing immortal shield dummy
     return cfg;
 }
 

@@ -340,7 +340,9 @@ MCSIM_HD void resolve_attack(PlayerState& attacker,
         attacker_evt.flags |= mc::FLAG_BLOCKED_IFRAMES;
         target_evt.flags   |= mc::FLAG_SPECIAL_EVENT;
         if (is_axe) {
-            target.shield_cooldown = mc::SHIELD_DISABLE_TICKS;
+            target.shield_cooldown = (cfg.shield_disable_ticks > 0)
+                ? cfg.shield_disable_ticks
+                : mc::SHIELD_DISABLE_TICKS;
             target.use_kind        = mc::USE_NONE;
             target.use_ticks       = 0;
             attacker_evt.flags    |= mc::FLAG_SPECIAL_EVENT;
@@ -373,8 +375,11 @@ MCSIM_HD void resolve_attack(PlayerState& attacker,
         attacker.vy = max_r(attacker.vy, real_t(0.01));
         attacker_evt.flags |= mc::FLAG_SPECIAL_EVENT;
         if (is_mace_density) {
-            // Wind Burst I: bounces attacker ~7.5 blocks up for chained aerial smashes + safe fall origin
-            attacker.vy = static_cast<real_t>(mc::MACE_WIND_BURST_I_LAUNCH_Y);
+            // Wind Burst I (~7.5 blocks) or Wind Burst II (~14 blocks) upward launch + safe fall origin
+            const float wb_launch = (cfg.wind_burst_level >= 2)
+                ? mc::MACE_WIND_BURST_II_LAUNCH_Y
+                : mc::MACE_WIND_BURST_I_LAUNCH_Y;
+            attacker.vy = static_cast<real_t>(wb_launch);
             attacker.ignore_fall_y = static_cast<float>(attacker.y);
         }
         // Extra horizontal knockback shockwave on target
@@ -642,7 +647,18 @@ MCSIM_HD void tick_item_use_and_slots(PlayerState& p,
         } else if (p.selected_slot == 4) {
             p.use_kind = mc::USE_NONE;
             p.use_ticks = 0;
-            if (holding_use && p.wind_charges > 0 && p.wind_charge_cd == 0) {
+            if (cfg.enable_fireworks) {
+                // Flight Duration 3 Firework Rocket boost while Elytra gliding
+                if (holding_use && p.is_gliding && p.firework_ticks == 0 && p.wind_charges > 0 && p.wind_charge_cd == 0) {
+                    p.firework_ticks = mc::FIREWORK_DURATION_3_TICKS;
+                    p.wind_charges--;
+                    if (cfg.static_shield_dummy && p.wind_charges < 16) {
+                        p.wind_charges = 64;
+                    }
+                    p.wind_charge_cd = mc::FIREWORK_COOLDOWN_TICKS;
+                    evt.flags |= mc::FLAG_SPECIAL_EVENT;
+                }
+            } else if (holding_use && p.wind_charges > 0 && p.wind_charge_cd == 0) {
                 spawn_projectile(projs, p, owner_id, mc::PROJ_WIND_CHARGE, mc::WIND_CHARGE_SPEED, 0.0f, 0);
                 p.wind_charges--;
                 p.wind_charge_cd = mc::WIND_CHARGE_COOLDOWN;
@@ -687,6 +703,7 @@ MCSIM_HD void tick_item_use_and_slots(PlayerState& p,
                 p.wearing_elytra = p.wearing_elytra ? 0 : 1;
                 if (!p.wearing_elytra) {
                     p.is_gliding = 0; // Swapping to Netherite Chestplate ends glide -> arms Mace Smash!
+                    p.firework_ticks = 0;
                 }
                 p.item_cooldown = 4;
             }

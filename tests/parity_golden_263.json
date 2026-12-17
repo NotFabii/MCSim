@@ -1,0 +1,42 @@
+{
+  "mc_version": "26.3",
+  "movement": {
+    "walk_ms": 4.317181,
+    "sprint_ms": 5.612335,
+    "diag_walk_ms": 4.405286,
+    "sneak_ms": 1.295154,
+    "soul_sand_ms": 2.507677,
+    "honey_ms": 2.507677,
+    "ice_ms": 4.157233,
+    "jump_apex": 1.252203,
+    "jump_air_ticks": 11
+  },
+  "mining_ticks": {
+    "stone_iron_pick": 8,
+    "stone_iron_pick_2nd_with_delay": 13,
+    "stone_iron_pick_airborne": 38,
+    "stone_hand": 150,
+    "oak_log_hand": 60,
+    "oak_log_iron_axe": 10,
+    "obsidian_diamond_pick": 188,
+    "cobweb_diamond_sword": 8,
+    "white_wool_shears": 5,
+    "dirt_hand": 15
+  },
+  "combat": {
+    "dia_sword_vs_dia_armor": 1.890000,
+    "dia_crit_vs_dia_armor": 3.202500,
+    "dia_sword_vs_dia_prot4": 0.680400,
+    "dragon_body_from_7": 2.750000,
+    "dragon_body_from_40": 11.000000
+  },
+  "fall_damage": {
+    "drop_3_5m": 0,
+    "drop_4_0m": 1,
+    "drop_10_0m": 7,
+    "drop_10_0m_hay": 1
+  },
+  "explosions": {
+    "bed_open_2m_normal": 51.00
+  }
+}

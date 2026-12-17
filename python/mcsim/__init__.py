@@ -31,10 +31,41 @@ from .bindings import (
     SimConfig,
 )
 from .env import MCSim, StepOutput
+from .world import (
+    MCCudaConfig,
+    MCCudaEnv,
+    REWARD_DEFAULT,
+    REWARD_ENDER_DRAGON,
+    REWARD_NETHER_BASTION,
+    REWARD_NONE,
+    REWARD_WOOD_TO_IRON,
+    WORLDGEN_FAST_LEGACY,
+    WORLDGEN_NOISEROUTER,
+    WORLD_STATS_NAMES,
+    WorldConfig,
+    WorldSim,
+    WorldStepResult,
+)
+
+PvPSim = MCSim
 
 __all__ = [
     "MCSim",
+    "PvPSim",
     "SimConfig",
+    "WorldSim",
+    "WorldConfig",
+    "WorldStepResult",
+    "MCCudaEnv",
+    "MCCudaConfig",
+    "REWARD_DEFAULT",
+    "REWARD_WOOD_TO_IRON",
+    "REWARD_NETHER_BASTION",
+    "REWARD_ENDER_DRAGON",
+    "REWARD_NONE",
+    "WORLDGEN_NOISEROUTER",
+    "WORLDGEN_FAST_LEGACY",
+    "WORLD_STATS_NAMES",
     "PlayerState",
     "ProjectileState",
     "StepOutput",

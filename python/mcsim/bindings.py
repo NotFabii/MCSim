@@ -82,6 +82,10 @@ class SimConfig(ctypes.Structure):
         ("enable_elytra",          ctypes.c_uint8),
         ("initial_wearing_elytra", ctypes.c_uint8),
         ("feather_falling_epf",    ctypes.c_float),
+        ("shield_disable_ticks",   ctypes.c_int16),
+        ("wind_burst_level",       ctypes.c_uint8),
+        ("enable_fireworks",       ctypes.c_uint8),
+        ("static_shield_dummy",    ctypes.c_uint8),
     ]
 
     @classmethod
@@ -110,6 +114,13 @@ class SimConfig(ctypes.Structure):
         lib = load_library()
         cfg = cls()
         lib.mcsim_mace_config(ctypes.byref(cfg))
+        return cfg
+
+    @classmethod
+    def default_stun_showcase(cls) -> "SimConfig":
+        lib = load_library()
+        cfg = cls()
+        lib.mcsim_stun_showcase_config(ctypes.byref(cfg))
         return cfg
 
 
@@ -166,6 +177,7 @@ class PlayerState(ctypes.Structure):
         ("wind_charge_cd",   ctypes.c_uint8),
         ("pearl_cd",         ctypes.c_uint8),
         ("prev_jump",        ctypes.c_uint8),
+        ("firework_ticks",   ctypes.c_int16),
     ]
 
 
@@ -254,8 +266,10 @@ def load_library() -> ctypes.CDLL:
     lib.mcsim_axe_config.restype      = None
     lib.mcsim_diapot_config.argtypes  = [ctypes.POINTER(SimConfig)]
     lib.mcsim_diapot_config.restype   = None
-    lib.mcsim_mace_config.argtypes    = [ctypes.POINTER(SimConfig)]
-    lib.mcsim_mace_config.restype     = None
+    lib.mcsim_mace_config.argtypes          = [ctypes.POINTER(SimConfig)]
+    lib.mcsim_mace_config.restype           = None
+    lib.mcsim_stun_showcase_config.argtypes = [ctypes.POINTER(SimConfig)]
+    lib.mcsim_stun_showcase_config.restype  = None
 
     lib.mcsim_create.argtypes = [c_int32, ctypes.POINTER(SimConfig), c_int32]
     lib.mcsim_create.restype  = c_void_p

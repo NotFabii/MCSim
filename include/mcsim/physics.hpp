@@ -147,6 +147,7 @@ MCSIM_HD void move_and_collide_arena(PlayerState& p, const SimConfig& cfg) {
     // Fall distance & fall damage (Entity.checkFallDamage + LivingEntity.causeFallDamage + WindCharge impulse safety)
     if (on_ground_now) {
         p.is_gliding = 0;
+        p.firework_ticks = 0;
         float eff_fall = p.fall_distance;
         // Vanilla currentImpulseImpactPos: Wind Charge / Wind Burst cancels fall damage at or above origin Y
         if (p.ignore_fall_y > -1.0e5f) {
@@ -318,10 +319,20 @@ MCSIM_HD void tick_player_movement(PlayerState& p, const PlayerAction& act, cons
     if (p.is_gliding) {
         if (!p.wearing_elytra || p.on_ground) {
             p.is_gliding = 0;
+            p.firework_ticks = 0;
         } else {
-            const real_t old_vh = sqrt(p.vx * p.vx + p.vz * p.vz);
             real_t lx, ly, lz;
             calculate_view_vector(p.pitch, p.yaw, lx, ly, lz);
+
+            // Exact MC 26.4 FireworkRocketEntity.tick() Elytra boost
+            if (p.firework_ticks > 0) {
+                p.vx += lx * real_t(0.1) + (lx * real_t(1.5) - p.vx) * real_t(0.5);
+                p.vy += ly * real_t(0.1) + (ly * real_t(1.5) - p.vy) * real_t(0.5);
+                p.vz += lz * real_t(0.1) + (lz * real_t(1.5) - p.vz) * real_t(0.5);
+                p.firework_ticks--;
+            }
+
+            const real_t old_vh = sqrt(p.vx * p.vx + p.vz * p.vz);
             const float pitch_rad = p.pitch * mc::DEG_TO_RAD;
             const real_t lh = sqrt(lx * lx + lz * lz);
             const real_t vh = old_vh;
@@ -369,6 +380,7 @@ MCSIM_HD void tick_player_movement(PlayerState& p, const PlayerAction& act, cons
             return;
         }
     }
+    p.firework_ticks = 0;
 
     // 8b. LivingEntity.travelInAir -> handleRelativeFrictionAndCalculateMovement
     // Speed II stacks multiplicatively (+40%) on ground movement speed (exact ADD_MULTIPLIED_TOTAL)
