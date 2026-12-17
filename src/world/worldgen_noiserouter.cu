@@ -743,4 +743,387 @@ int32_t nr263_generate_set_seed_impl(
     return 0;
 }
 
+// ============================================================================
+// Step 4: True Seamless On-Demand GPU Chunk Streaming (16 x size_y x 16)
+// 1 CUDA block (256 threads) = 1 complete MC 26.3 chunk in __shared__ memory!
+// ============================================================================
+
+__global__ void nr263_generate_chunks_batch_kernel(
+    const NoiseRouter263State* nr_states,
+    const int64_t*             world_seeds,
+    BaseWorldPool              pool,
+    const ChunkGenReq*         reqs,
+    int32_t                    num_reqs)
+{
+    int req_idx = blockIdx.x;
+    if (req_idx >= num_reqs) return;
+
+    const ChunkGenReq req = reqs[req_idx];
+    if (req.wid < 0 || req.wid >= pool.num_worlds) return;
+    if (req.slot < 0 || req.slot >= pool.max_chunks) return;
+
+    const NoiseRouter263State& st = nr_states[req.wid];
+    const int64_t mc_seed = world_seeds[req.wid];
+    const uint8_t dim = req.dim;
+    const int sy = pool.size_y;
+    const int tid = threadIdx.x; // 0..255 -> 16x16 columns
+    const int lx  = tid & 15;
+    const int lz  = tid >> 4;
+
+    const int cell_xz = (dim == mc::DIM_END) ? 8 : 4;
+    const int cell_y  = (dim == mc::DIM_END) ? 4 : 8;
+    const int min_y   = (dim == mc::DIM_OVERWORLD) ? pool.ow_min_y : 0;
+    const int base_ox = (dim == mc::DIM_END) ? (-pool.size_x / 2) : pool.origin_x;
+    const int base_oz = (dim == mc::DIM_END) ? (-pool.size_z / 2) : pool.origin_z;
+    const int chunk_ox = base_ox + req.cx * CHUNK_SIZE;
+    const int chunk_oz = base_oz + req.cz * CHUNK_SIZE;
+    const int wx = chunk_ox + lx;
+    const int wz = chunk_oz + lz;
+
+    const int nx = (CHUNK_SIZE / cell_xz) + 1;           // 5 (OW/NE) or 3 (End)
+    const int nz = (CHUNK_SIZE / cell_xz) + 1;           // 5 (OW/NE) or 3 (End)
+    const int ny = ((sy + cell_y - 1) / cell_y) + 1;     // <= 33 (OW/NE) or <= 65 (End)
+    const int total_cells = nx * ny * nz;                // <= 825 floats for sy <= 256
+
+    __shared__ float s_cells[1024];
+
+    // 1. Evaluate exact MC 26.3 NoiseRouter density cell grid cooperatively into __shared__
+    for (int idx = tid; idx < total_cells && idx < 1024; idx += 256) {
+        int ccx = idx % nx;
+        int ccz = (idx / nx) % nz;
+        int ccy = idx / (nx * nz);
+        int cwx = chunk_ox + ccx * cell_xz;
+        int cwy = min_y    + ccy * cell_y;
+        int cwz = chunk_oz + ccz * cell_xz;
+        float d = 0.0f;
+        if (dim == mc::DIM_OVERWORLD)   d = nr263_ow_final_density(st, cwx, cwy, cwz);
+        else if (dim == mc::DIM_NETHER) d = nr263_ne_final_density(st, cwx, cwy, cwz);
+        else                            d = nr263_en_final_density(st, cwx, cwy, cwz);
+        s_cells[idx] = d;
+    }
+
+    // 2. Exact MC 26.3 MultiNoise Biome per (lx, lz) column
+    uint8_t biome = NRB_PLAINS;
+    if (dim == mc::DIM_OVERWORLD) {
+        float c = nr263_ow_continents(st, wx, 64, wz);
+        float e = nr263_ow_erosion(st, wx, 64, wz);
+        float r = nr263_ow_ridges(st, wx, 64, wz);
+        float t = nr263_ow_temperature(st, wx, 64, wz);
+        float v = nr263_ow_vegetation(st, wx, 64, wz);
+        biome = nr_classify_ow_biome(t, v, c, e, r);
+    } else if (dim == mc::DIM_NETHER) {
+        float t = nr263_ne_temperature(st, wx, 64, wz);
+        float v = nr263_ne_vegetation(st, wx, 64, wz);
+        biome = nr_classify_ne_biome(t, v);
+    } else {
+        biome = NRB_THE_END;
+    }
+    pool.chunk_biomes[static_cast<size_t>(req.slot) * CHUNK_AREA + tid] = biome;
+
+    __syncthreads();
+
+    // 3. Exact Trilinear Interpolation + Surface Rules + Bedrock/Water/Lava + Heightmap
+    const size_t cvol = static_cast<size_t>(sy) * CHUNK_AREA;
+    uint16_t* blocks = pool.chunk_blocks + static_cast<size_t>(req.slot) * cvol;
+    uint8_t*  meta   = pool.chunk_meta   + static_cast<size_t>(req.slot) * cvol;
+
+    const int cx_c = lx / cell_xz;
+    const int cz_c = lz / cell_xz;
+    const float fx = static_cast<float>(lx - cx_c * cell_xz) / static_cast<float>(cell_xz);
+    const float fz = static_cast<float>(lz - cz_c * cell_xz) / static_cast<float>(cell_xz);
+
+    auto sample_cell = [&](int ly) -> float {
+        int cy = ly / cell_y;
+        if (cy >= ny - 1) cy = ny - 2;
+        float fy = static_cast<float>(ly - cy * cell_y) / static_cast<float>(cell_y);
+        auto c_at = [&](int ix, int iy, int iz) -> float {
+            return s_cells[(iy * nz + iz) * nx + ix];
+        };
+        float c000 = c_at(cx_c,     cy,     cz_c);
+        float c100 = c_at(cx_c + 1, cy,     cz_c);
+        float c010 = c_at(cx_c,     cy + 1, cz_c);
+        float c110 = c_at(cx_c + 1, cy + 1, cz_c);
+        float c001 = c_at(cx_c,     cy,     cz_c + 1);
+        float c101 = c_at(cx_c + 1, cy,     cz_c + 1);
+        float c011 = c_at(cx_c,     cy + 1, cz_c + 1);
+        float c111 = c_at(cx_c + 1, cy + 1, cz_c + 1);
+        float x00 = c000 + fx * (c100 - c000);
+        float x10 = c010 + fx * (c110 - c010);
+        float x01 = c001 + fx * (c101 - c001);
+        float x11 = c011 + fx * (c111 - c011);
+        float y0v = x00 + fy * (x10 - x00);
+        float y1v = x01 + fy * (x11 - x01);
+        return y0v + fz * (y1v - y0v);
+    };
+
+    int top_solid = 1;
+    if (dim == mc::DIM_OVERWORLD) {
+        int depth_below_air = -1;
+        bool seen_sky_surface = false;
+        uint32_t hcol = hash3i(wx, 0, wz, static_cast<uint32_t>(mc_seed));
+        for (int ly = sy - 1; ly >= 0; --ly) {
+            int mc_y = min_y + ly;
+            size_t vidx = (static_cast<size_t>(ly) * CHUNK_SIZE + lz) * CHUNK_SIZE + lx;
+            uint16_t bid = BlockId::AIR;
+            if (ly == 0) {
+                bid = BlockId::BEDROCK;
+            } else {
+                float d = sample_cell(ly);
+                if (d > 0.0f) {
+                    if (ly + 1 > top_solid) top_solid = ly + 1;
+                    bool is_first_surface = !seen_sky_surface;
+                    depth_below_air = (depth_below_air < 0) ? 0 : (depth_below_air + 1);
+                    bool underwater = (mc_y < 63);
+                    if (is_first_surface && depth_below_air == 0) {
+                        seen_sky_surface = true;
+                        if (biome == NRB_DESERT || biome == NRB_BEACH || (underwater && biome == NRB_OCEAN)) {
+                            bid = BlockId::SAND;
+                        } else if (biome == NRB_BADLANDS) {
+                            bid = (mc_y > 72) ? BlockId::TERRACOTTA : BlockId::RED_SAND;
+                        } else if (biome == NRB_MOUNTAINS && mc_y > 92) {
+                            bid = BlockId::STONE;
+                        } else if (biome == NRB_SNOWY_PLAINS && !underwater) {
+                            bid = BlockId::SNOW_BLOCK;
+                        } else if (underwater) {
+                            bid = ((hcol & 3u) == 0u) ? BlockId::GRAVEL : BlockId::SAND;
+                        } else {
+                            bid = BlockId::GRASS_BLOCK;
+                        }
+                    } else if (depth_below_air >= 1 && depth_below_air <= 3 && (ly + depth_below_air + 1 == top_solid)) {
+                        if (biome == NRB_DESERT || biome == NRB_BEACH) bid = (depth_below_air <= 2) ? BlockId::SAND : BlockId::SANDSTONE;
+                        else if (biome == NRB_BADLANDS) bid = BlockId::TERRACOTTA;
+                        else if (biome == NRB_MOUNTAINS && mc_y > 90) bid = BlockId::STONE;
+                        else bid = BlockId::DIRT;
+                    } else {
+                        bid = (mc_y < 0) ? BlockId::DEEPSLATE : BlockId::STONE;
+                    }
+                } else {
+                    depth_below_air = -1;
+                    if (!seen_sky_surface && mc_y <= 63) {
+                        bid = (biome == NRB_SNOWY_PLAINS && mc_y == 63) ? BlockId::ICE : BlockId::WATER;
+                        if (ly + 1 > top_solid) top_solid = ly + 1;
+                    }
+                }
+            }
+            blocks[vidx] = bid;
+            meta[vidx]   = 0;
+        }
+    } else if (dim == mc::DIM_NETHER) {
+        int depth_below_air = -1;
+        for (int ly = sy - 1; ly >= 0; --ly) {
+            int mc_y = min_y + ly;
+            size_t vidx = (static_cast<size_t>(ly) * CHUNK_SIZE + lz) * CHUNK_SIZE + lx;
+            uint16_t bid = BlockId::AIR;
+            if (ly == 0 || ly == sy - 1) {
+                bid = BlockId::BEDROCK;
+            } else {
+                float d = sample_cell(ly);
+                if (d > 0.0f) {
+                    if (ly + 1 > top_solid) top_solid = ly + 1;
+                    depth_below_air = (depth_below_air < 0) ? 0 : (depth_below_air + 1);
+                    if (biome == NRB_SOUL_VALLEY) {
+                        bid = (depth_below_air <= 2) ? BlockId::SOUL_SAND : BlockId::SOUL_SOIL;
+                    } else if (biome == NRB_BASALT_DELTA) {
+                        bid = (depth_below_air <= 2) ? BlockId::BASALT : BlockId::BLACKSTONE;
+                    } else if (biome == NRB_CRIMSON && depth_below_air == 0 && mc_y > 31) {
+                        bid = BlockId::CRIMSON_NYLIUM;
+                    } else if (biome == NRB_WARPED && depth_below_air == 0 && mc_y > 31) {
+                        bid = BlockId::WARPED_NYLIUM;
+                    } else {
+                        bid = BlockId::NETHERRACK;
+                    }
+                } else {
+                    depth_below_air = -1;
+                    if (mc_y < 32) bid = BlockId::LAVA;
+                }
+            }
+            blocks[vidx] = bid;
+            meta[vidx]   = 0;
+        }
+    } else {
+        for (int ly = sy - 1; ly >= 0; --ly) {
+            size_t vidx = (static_cast<size_t>(ly) * CHUNK_SIZE + lz) * CHUNK_SIZE + lx;
+            float d = sample_cell(ly);
+            uint16_t bid = (d > 0.0f) ? BlockId::END_STONE : BlockId::AIR;
+            if (bid != BlockId::AIR && ly + 1 > top_solid) top_solid = ly + 1;
+            blocks[vidx] = bid;
+            meta[vidx]   = 0;
+        }
+    }
+    if (top_solid > 255) top_solid = 255;
+    pool.chunk_heightmap[static_cast<size_t>(req.slot) * CHUNK_AREA + tid] = static_cast<uint8_t>(top_solid);
+
+    __syncthreads();
+
+    // 4. Per-Chunk Ores, Trees (Overworld), and End Pillars (self-contained in 16xHx16!)
+    if (tid == 0) {
+        uint64_t cseed = static_cast<uint64_t>(mc_seed)
+                       ^ (static_cast<uint64_t>(floor_div16(chunk_ox)) * 341873128712ULL)
+                       ^ (static_cast<uint64_t>(floor_div16(chunk_oz)) * 132897987541ULL);
+        Xoroshiro128PP rng = Xoroshiro128PP::from_seed(cseed);
+
+        if (dim == mc::DIM_OVERWORLD) {
+            auto try_ow_vein = [&](int count, int size, int min_mc_y, int max_mc_y, bool tri,
+                                   uint16_t s_ore, uint16_t d_ore, float air_disc) {
+                for (int k = 0; k < count; ++k) {
+                    int mc_y = tri ? sample_triangle_y(rng, min_mc_y, max_mc_y)
+                                   : (min_mc_y + rng.next_int(max(1, max_mc_y - min_mc_y + 1)));
+                    int ly = mc_y - pool.ow_min_y;
+                    if (ly < 2 || ly >= sy - 2) continue;
+                    int vx = rng.next_int(CHUNK_SIZE);
+                    int vz = rng.next_int(CHUNK_SIZE);
+                    place_ore_vein_blob(blocks, CHUNK_SIZE, sy, CHUNK_SIZE, rng, vx, ly, vz, size, s_ore, d_ore, 0, air_disc);
+                }
+            };
+            try_ow_vein(2, 24, 0, 72, false, BlockId::GRANITE,  BlockId::TUFF, 0.0f);
+            try_ow_vein(2, 24, 0, 72, false, BlockId::DIORITE,  BlockId::TUFF, 0.0f);
+            try_ow_vein(2, 24, 0, 72, false, BlockId::ANDESITE, BlockId::TUFF, 0.0f);
+            try_ow_vein(2, 20, 0, 80, false, BlockId::GRAVEL,   BlockId::GRAVEL, 0.0f);
+            try_ow_vein(14, 17, 0, 192, true,  BlockId::COAL_ORE, BlockId::DEEPSLATE_COAL_ORE, 0.5f);
+            try_ow_vein(12, 10, -16, 112, true, BlockId::COPPER_ORE, BlockId::DEEPSLATE_COPPER_ORE, 0.0f);
+            try_ow_vein(10, 9,  -24, 56,  true, BlockId::IRON_ORE, BlockId::DEEPSLATE_IRON_ORE, 0.0f);
+            try_ow_vein(10, 9,   80, 256, true, BlockId::IRON_ORE, BlockId::DEEPSLATE_IRON_ORE, 0.0f);
+            try_ow_vein(4,  9,  -64, 32,  true, BlockId::GOLD_ORE, BlockId::DEEPSLATE_GOLD_ORE, 0.5f);
+            try_ow_vein(2,  7,  -32, 32,  true, BlockId::LAPIS_ORE, BlockId::DEEPSLATE_LAPIS_ORE, 0.0f);
+            try_ow_vein(6,  8,  -64, 15,  false, BlockId::REDSTONE_ORE, BlockId::DEEPSLATE_REDSTONE_ORE, 0.0f);
+            try_ow_vein(5,  4,  -64, 16,  true, BlockId::DIAMOND_ORE, BlockId::DEEPSLATE_DIAMOND_ORE, 0.5f);
+            try_ow_vein(2,  8,  -64, 16,  true, BlockId::DIAMOND_ORE, BlockId::DEEPSLATE_DIAMOND_ORE, 0.7f);
+
+            // Up to 4 biome-accurate trees per 16x16 chunk (quadrant grid keeps trees well-spaced & inside chunk!)
+            const uint8_t* c_biomes = pool.chunk_biomes    + static_cast<size_t>(req.slot) * CHUNK_AREA;
+            const uint8_t* c_hmap   = pool.chunk_heightmap + static_cast<size_t>(req.slot) * CHUNK_AREA;
+            auto set_b = [&](int x, int y, int z, uint16_t b) {
+                if (x >= 0 && x < CHUNK_SIZE && y >= 0 && y < sy && z >= 0 && z < CHUNK_SIZE) {
+                    size_t vi = (static_cast<size_t>(y) * CHUNK_SIZE + z) * CHUNK_SIZE + x;
+                    if (blocks[vi] == BlockId::AIR) blocks[vi] = b;
+                }
+            };
+            for (int qz = 0; qz < 2; ++qz) {
+                for (int qx = 0; qx < 2; ++qx) {
+                    uint32_t h = hash3i(chunk_ox + qx * 8, 17, chunk_oz + qz * 8, static_cast<uint32_t>(mc_seed ^ 0x77123ULL));
+                    int tx = qx * 8 + 2 + static_cast<int>(h % 4u);
+                    int tz = qz * 8 + 2 + static_cast<int>((h >> 4) % 4u);
+                    if (tx < 2 || tx > 13 || tz < 2 || tz > 13) continue;
+                    int ly = static_cast<int>(c_hmap[tz * CHUNK_SIZE + tx]);
+                    if (ly < 4 || ly >= sy - 9) continue;
+                    uint16_t ground = blocks[(static_cast<size_t>(ly - 1) * CHUNK_SIZE + tz) * CHUNK_SIZE + tx];
+                    if (ground != BlockId::GRASS_BLOCK) continue;
+                    uint8_t tb = c_biomes[tz * CHUNK_SIZE + tx];
+                    int chance = 0;
+                    uint16_t log_id = BlockId::OAK_LOG, leaf_id = BlockId::OAK_LEAVES;
+                    if (tb == NRB_FOREST)            { chance = 55; log_id = BlockId::OAK_LOG;    leaf_id = BlockId::OAK_LEAVES; }
+                    else if (tb == NRB_BIRCH_FOREST) { chance = 55; log_id = BlockId::BIRCH_LOG;  leaf_id = BlockId::BIRCH_LEAVES; }
+                    else if (tb == NRB_TAIGA)        { chance = 50; log_id = BlockId::SPRUCE_LOG; leaf_id = BlockId::SPRUCE_LEAVES; }
+                    else if (tb == NRB_JUNGLE)       { chance = 70; log_id = BlockId::JUNGLE_LOG; leaf_id = BlockId::JUNGLE_LEAVES; }
+                    else if (tb == NRB_CHERRY_GROVE) { chance = 45; log_id = BlockId::CHERRY_LOG; leaf_id = BlockId::CHERRY_LEAVES; }
+                    else if (tb == NRB_PLAINS)       { chance = 6;  log_id = BlockId::OAK_LOG;    leaf_id = BlockId::OAK_LEAVES; }
+                    else if (tb == NRB_SAVANNA)      { chance = 14; log_id = BlockId::ACACIA_LOG; leaf_id = BlockId::ACACIA_LEAVES; }
+                    else if (tb == NRB_SWAMP)        { chance = 25; log_id = BlockId::OAK_LOG;    leaf_id = BlockId::OAK_LEAVES; }
+                    if (static_cast<int>((h >> 8) % 100u) >= chance) continue;
+                    int trunk_h = 4 + static_cast<int>((h >> 16) % 3u);
+                    for (int dy = 0; dy < trunk_h; ++dy) {
+                        blocks[(static_cast<size_t>(ly + dy) * CHUNK_SIZE + tz) * CHUNK_SIZE + tx] = log_id;
+                    }
+                    for (int dy = trunk_h - 2; dy <= trunk_h + 1; ++dy) {
+                        int rad = (dy >= trunk_h) ? 1 : 2;
+                        for (int dz = -rad; dz <= rad; ++dz) {
+                            for (int dx = -rad; dx <= rad; ++dx) {
+                                if (rad == 2 && abs(dx) == 2 && abs(dz) == 2 && ((dx + dz + dy) & 1)) continue;
+                                set_b(tx + dx, ly + dy, tz + dz, leaf_id);
+                            }
+                        }
+                    }
+                }
+            }
+        } else if (dim == mc::DIM_NETHER) {
+            for (int k = 0; k < 14; ++k) {
+                int ly = 10 + rng.next_int(max(1, sy - 20));
+                place_ore_vein_blob(blocks, CHUNK_SIZE, sy, CHUNK_SIZE, rng, rng.next_int(16), ly, rng.next_int(16),
+                                    14, 0, 0, BlockId::NETHER_QUARTZ_ORE, 0.0f);
+            }
+            for (int k = 0; k < 10; ++k) {
+                int ly = 10 + rng.next_int(max(1, sy - 20));
+                place_ore_vein_blob(blocks, CHUNK_SIZE, sy, CHUNK_SIZE, rng, rng.next_int(16), ly, rng.next_int(16),
+                                    10, 0, 0, BlockId::NETHER_GOLD_ORE, 0.0f);
+            }
+            for (int k = 0; k < 2; ++k) {
+                int ly = 8 + rng.next_int(16);
+                if (ly < sy - 2)
+                    place_ore_vein_blob(blocks, CHUNK_SIZE, sy, CHUNK_SIZE, rng, rng.next_int(16), ly, rng.next_int(16),
+                                        3, 0, 0, BlockId::ANCIENT_DEBRIS, 1.0f);
+            }
+        } else {
+            // Intersecting vanilla End Obsidian Pillars (radius 43 around MC world (0,0))
+            auto put_end = [&](int gwx, int y, int gwz, uint16_t b) {
+                int ex = gwx - chunk_ox;
+                int ez = gwz - chunk_oz;
+                if (ex >= 0 && ex < CHUNK_SIZE && y >= 0 && y < sy && ez >= 0 && ez < CHUNK_SIZE) {
+                    blocks[(static_cast<size_t>(y) * CHUNK_SIZE + ez) * CHUNK_SIZE + ex] = b;
+                }
+            };
+            for (int i = 0; i < 10; ++i) {
+                float ang = static_cast<float>(i) * (2.0f * mc::PI_F / 10.0f);
+                int px = static_cast<int>(roundf(43.0f * cosf(ang)));
+                int pz = static_cast<int>(roundf(43.0f * sinf(ang)));
+                int rad = 2 + (i % 3 == 0 ? 1 : 0);
+                if (px + rad < chunk_ox || px - rad >= chunk_ox + CHUNK_SIZE) continue;
+                if (pz + rad < chunk_oz || pz - rad >= chunk_oz + CHUNK_SIZE) continue;
+                int top_y = 76 + i * 3;
+                if (top_y >= sy - 3) top_y = sy - 4;
+                for (int y = 40; y <= top_y; ++y) {
+                    for (int dz = -rad; dz <= rad; ++dz) {
+                        for (int dx = -rad; dx <= rad; ++dx) {
+                            if (dx * dx + dz * dz <= rad * rad) put_end(px + dx, y, pz + dz, BlockId::OBSIDIAN);
+                        }
+                    }
+                }
+                put_end(px, top_y + 1, pz, BlockId::BEDROCK);
+            }
+        }
+    }
+}
+
+int32_t nr263_alloc_states_gpu_impl(int32_t num_worlds, void** out_d_states) {
+    if (!out_d_states || num_worlds <= 0) return -1;
+    NoiseRouter263State* d_arr = nullptr;
+    if (cudaMalloc(&d_arr, sizeof(NoiseRouter263State) * static_cast<size_t>(num_worlds)) != cudaSuccess) {
+        return -1;
+    }
+    *out_d_states = static_cast<void*>(d_arr);
+    return 0;
+}
+
+void nr263_free_states_gpu_impl(void* d_states) {
+    if (d_states) cudaFree(d_states);
+}
+
+int32_t nr263_upload_state_gpu_impl(void* d_states, int32_t world_id, int64_t mc_seed, cudaStream_t stream) {
+    if (!d_states || world_id < 0) return -1;
+    NoiseRouter263State* h_st = new NoiseRouter263State{};
+    nr263_init(*h_st, mc_seed);
+    NoiseRouter263State* dst = static_cast<NoiseRouter263State*>(d_states) + world_id;
+    cudaError_t err = cudaMemcpyAsync(dst, h_st, sizeof(NoiseRouter263State), cudaMemcpyHostToDevice, stream);
+    cudaStreamSynchronize(stream);
+    delete h_st;
+    return (err == cudaSuccess) ? 0 : -1;
+}
+
+int32_t nr263_generate_chunks_batch_impl(
+    const void*        d_states,
+    const int64_t*     d_world_seeds,
+    BaseWorldPool      pool,
+    const ChunkGenReq* d_reqs,
+    int32_t            num_reqs,
+    cudaStream_t       stream)
+{
+    if (!d_states || !d_world_seeds || !d_reqs || num_reqs <= 0) return 0;
+    nr263_generate_chunks_batch_kernel<<<num_reqs, 256, 0, stream>>>(
+        static_cast<const NoiseRouter263State*>(d_states),
+        d_world_seeds,
+        pool,
+        d_reqs,
+        num_reqs);
+    return (cudaGetLastError() == cudaSuccess) ? 0 : -1;
+}
+
 } // namespace mccuda

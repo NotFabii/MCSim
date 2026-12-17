@@ -477,6 +477,7 @@ MCCUDA_HD void teleport_player_dimension(
 {
     if (pool.num_dims <= target_dim) return;
     PlayerState& p = env.player;
+    uint8_t prev_dim  = p.dimension;
     p.dimension       = target_dim;
     delta.dimension   = target_dim;
     p.portal_ticks    = 0;
@@ -488,6 +489,17 @@ MCCUDA_HD void teleport_player_dimension(
 
     int tx = pool.size_x / 2;
     int tz = pool.size_z / 2;
+    if (pool.max_chunks > 0) {
+        int mc_x = pool.origin_x + fast_floor(p.x);
+        int mc_z = pool.origin_z + fast_floor(p.z);
+        if (prev_dim == mc::DIM_OVERWORLD && target_dim == mc::DIM_NETHER) {
+            tx = floor_div8(mc_x) - pool.origin_x;
+            tz = floor_div8(mc_z) - pool.origin_z;
+        } else if (prev_dim == mc::DIM_NETHER && target_dim == mc::DIM_OVERWORLD) {
+            tx = (mc_x * 8) - pool.origin_x;
+            tz = (mc_z * 8) - pool.origin_z;
+        }
+    }
     int ty = world_get_sky_height(pool, env.base_world_id, tx, tz, target_dim);
     if (target_dim == mc::DIM_NETHER) {
         ty = 27;
@@ -515,6 +527,15 @@ MCCUDA_HD void teleport_player_dimension(
         }
     } else {
         if (ty < pool.sea_level) ty = pool.sea_level + 1;
+        if (prev_dim == mc::DIM_NETHER && pool.max_chunks > 0) {
+            // Safe arrival pad when returning from Nether to newly streamed Overworld coords
+            for (int dx = -1; dx <= 1; ++dx)
+                for (int dz = -1; dz <= 1; ++dz) {
+                    world_set_block(pool, delta, tx + dx, ty - 1, tz + dz, BlockId::OBSIDIAN, 0);
+                    world_set_block(pool, delta, tx + dx, ty,     tz + dz, BlockId::AIR, 0);
+                    world_set_block(pool, delta, tx + dx, ty + 1, tz + dz, BlockId::AIR, 0);
+                }
+        }
     }
 
     p.x = static_cast<float>(tx) + 0.5f;

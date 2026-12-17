@@ -971,12 +971,14 @@ MCCUDA_HD_FN void step_player_physics(
         p.vz *= drag_h;
     }
 
-    // Keep player inside world X/Z bounds
-    float max_x = static_cast<float>(pool.size_x) - 0.5f;
-    float max_z = static_cast<float>(pool.size_z) - 0.5f;
-    if (p.x < 0.5f) { p.x = 0.5f; p.vx = 0.0f; }
+    // Keep player inside world X/Z bounds (real +-30M World Border when streaming, or fixed box in unit tests)
+    float min_x = world_min_x(pool, 0.5f);
+    float max_x = world_max_x(pool, 0.5f);
+    float min_z = world_min_z(pool, 0.5f);
+    float max_z = world_max_z(pool, 0.5f);
+    if (p.x < min_x) { p.x = min_x; p.vx = 0.0f; }
     if (p.x > max_x) { p.x = max_x; p.vx = 0.0f; }
-    if (p.z < 0.5f) { p.z = 0.5f; p.vz = 0.0f; }
+    if (p.z < min_z) { p.z = min_z; p.vz = 0.0f; }
     if (p.z > max_z) { p.z = max_z; p.vz = 0.0f; }
 
     // 10. Fall Distance & Fall Damage (LivingEntity.checkFallDamage)

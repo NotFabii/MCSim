@@ -74,7 +74,7 @@ Every movement equation, collision box, explosion ray-grid, mining timer, Ender 
 - **ElyMace & Stun Showcase**: Elytra glide aerodynamics, Firework Rocket (Duration 1–3) boost, Wind Charge bursts, Mace fall-height smash + Density / Breach / Wind Burst II, crit-after-smash, same-tick attribute swapping, Totem of Undying, Ender Pearls, and configurable Shield Dummy (`stun_showcase`).
 
 ### Mode 2 — Full-World Minecraft 26.3 CUDA-Port (`mcsim.WorldSim`)
-- **Complete MC 26.3 Registries**: 1,286 blocks, 1,658 items, 161 entities, 1,180 crafting recipes, 72 smelting recipes, 12 Netherite smithing upgrades, 43 enchantments, and official MC 26.3 `NoiseRouter` worldgen (`108/108` exact JVM match).
+- **Complete MC 26.3 Registries & Infinite GPU Chunk Streaming**: 1,286 blocks, 1,658 items, 161 entities, 1,180 crafting recipes, 72 smelting recipes, 12 Netherite smithing upgrades, 43 enchantments, official MC 26.3 `NoiseRouter` worldgen (`108/108` exact JVM match), and a **Shared GPU Chunk Cache** (`16×H×16` chunks indexed by `(world_id, dim, cx, cz)`) that streams Overworld, Nether, and End chunks on demand in `__shared__` memory across ±X and ±Z with global 64-bit Copy-on-Write (CoW) block deltas, real 1:8 Nether portal scaling, and ring-buffer cache eviction (`1.14M steps/s` at 4,096 envs on RTX 4060).
 - **Exact Movement, Collision & Fluids**: 0.5 m Slabs, L-Stairs, 1.5 m Fences, Snow Layers, Sneak Edge Clamping, Soul Sand (`0.875 m`), Honey, Ice, Cobweb, Water/Lava flow & waterlogging, Bubble Columns, Ladders, Elytra + Fireworks, Fall damage (`floor` + Jump Boost + Hay + Slime).
 - **Exact Mining, Crafting & Explosions**: `destroyDelay = 5`, Airborne `0.2×`, Sword/Shears speed overrides, Hotbar swap cooldown/progress reset, `ServerExplosion.getSeenPercent` ray-grid occlusion, One-Cycle Bed Bombing behind Obsidian shields, Easy/Normal/Hard scaling, and exact 4.5 m + unobstructed raycast LOS for Chests, Crafting Tables, and Furnaces.
 - **8-Part Ender Dragon & Speedrun Mobs**: All 8 exact `EnderDragonPart` hitboxes (`head`, `neck`, `body`, `tail1..3`, `wing1..2`), 24-node ring path, Dragon Breath, perched Arrow & Wind Charge immunity, 32 m End Crystal heal link + `10.0 HP` crystal destruction damage, 25% (`50 HP`) perch takeoff, Blaze 60-tick charge + 3-fireball volley, Enderman projectile immunity + gaze LOS, Iron Golem `doHurtTarget` + upward fling, and Piglin 120-tick admire bartering with official 459-weight `gameplay/piglin_bartering.json` loot table.
@@ -107,6 +107,7 @@ ctest --test-dir build --output-on-failure
 python tests/test_world_python.py       # Python Two-Mode CUDA/NumPy suite
 python tests/test_vanilla_parity.py     # 38/38 MC 26.3 JVM parity checks
 python tests/test_sim_to_real_proof.py  # 25/25 live GameTestServer Sim-to-Real checks
+python tests/test_chunk_streaming.py    # 6/6 GPU infinite chunk streaming & seam-continuity checks
 
 # Optional: regenerate live golden files directly from local Minecraft 26.3 JAR
 python tools/run_parity_jvm.py

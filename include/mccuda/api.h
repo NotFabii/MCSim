@@ -157,6 +157,28 @@ MCCUDA_API int32_t mccuda_read_base_meta(
 MCCUDA_API int32_t mccuda_sync(MCCudaHandle* h);
 MCCUDA_API int32_t mccuda_set_cuda_stream(MCCudaHandle* h, void* cuda_stream);
 
+// Live GPU Chunk Streaming telemetry & global-coordinate CoW voxel inspection
+MCCUDA_API int32_t mccuda_stream_stats(
+    const MCCudaHandle* h,
+    int32_t*            out_loaded_chunks,
+    int32_t*            out_max_chunks,
+    int64_t*            out_total_generated);
+MCCUDA_API int32_t mccuda_get_block_host(
+    MCCudaHandle* h,
+    int32_t       env_id,
+    int32_t       x,
+    int32_t       y,
+    int32_t       z,
+    uint16_t*     out_block_id);
+MCCUDA_API int32_t mccuda_set_block_host(
+    MCCudaHandle* h,
+    int32_t       env_id,
+    int32_t       x,
+    int32_t       y,
+    int32_t       z,
+    uint16_t      block_id,
+    uint8_t       meta);
+
 #ifdef __cplusplus
 }
 #endif

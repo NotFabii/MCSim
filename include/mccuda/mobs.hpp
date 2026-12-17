@@ -139,8 +139,8 @@ MCCUDA_HD_FN void enderman_random_teleport(
     MobState& m)
 {
     for (int tries = 0; tries < 8; ++tries) {
-        float tx = clampf(m.x + (env.rng.next_float() - 0.5f) * 32.0f, 2.0f, static_cast<float>(pool.size_x - 2));
-        float tz = clampf(m.z + (env.rng.next_float() - 0.5f) * 32.0f, 2.0f, static_cast<float>(pool.size_z - 2));
+        float tx = clampf(m.x + (env.rng.next_float() - 0.5f) * 32.0f, world_min_x(pool, 2.0f), world_max_x(pool, 2.0f));
+        float tz = clampf(m.z + (env.rng.next_float() - 0.5f) * 32.0f, world_min_z(pool, 2.0f), world_max_z(pool, 2.0f));
         int ty = world_get_sky_height(pool, delta.base_world_id, fast_floor(tx), fast_floor(tz), m.dimension);
         if (ty > 1 && ty < pool.size_y - 4) {
             uint16_t b_feet = world_get_block(pool, delta, fast_floor(tx), ty, fast_floor(tz));
@@ -848,9 +848,9 @@ MCCUDA_HD_FN void step_projectiles(
             if (reg.blocks[bid].flags & BF_HAS_COLLISION) {
                 if (pr.kind == mc::PROJ_ENDER_PEARL && pr.from_player) {
                     // Teleport player safely to previous position & apply 5.0 fall damage!
-                    p.x = clampf(pr.x, 0.5f, static_cast<float>(pool.size_x) - 0.5f);
+                    p.x = clampf(pr.x, world_min_x(pool, 0.5f), world_max_x(pool, 0.5f));
                     p.y = clampf(pr.y, 1.0f, static_cast<float>(pool.size_y) - 2.0f);
-                    p.z = clampf(pr.z, 0.5f, static_cast<float>(pool.size_z) - 0.5f);
+                    p.z = clampf(pr.z, world_min_z(pool, 0.5f), world_max_z(pool, 0.5f));
                     p.fall_distance = 0.0f;
                     damage_player(env, reg, mc::PEARL_SELF_DAMAGE, true, false);
                 } else if (pr.kind == mc::PROJ_FIREBALL || pr.kind == mc::PROJ_WITHER_SKULL) {
@@ -1020,8 +1020,8 @@ MCCUDA_HD_FN void step_mobs(
             float wx_d = m.wander_tx - m.x;
             float wz_d = m.wander_tz - m.z;
             if (wx_d * wx_d + wz_d * wz_d < 2.25f || (m.age_ticks % 120) == 0) {
-                m.wander_tx = clampf(m.x + (env.rng.next_float() - 0.5f) * 16.0f, 2.0f, static_cast<float>(pool.size_x - 2));
-                m.wander_tz = clampf(m.z + (env.rng.next_float() - 0.5f) * 16.0f, 2.0f, static_cast<float>(pool.size_z - 2));
+                m.wander_tx = clampf(m.x + (env.rng.next_float() - 0.5f) * 16.0f, world_min_x(pool, 2.0f), world_max_x(pool, 2.0f));
+                m.wander_tz = clampf(m.z + (env.rng.next_float() - 0.5f) * 16.0f, world_min_z(pool, 2.0f), world_max_z(pool, 2.0f));
             }
             steer_toward(m.wander_tx, m.wander_tz, sp_scale);
         };
@@ -1596,8 +1596,8 @@ MCCUDA_HD_FN void step_mobs(
         m.vz *= (m.on_ground ? 0.546f : 0.91f);
 
         // Keep mob in bounds
-        m.x = clampf(m.x, 1.0f, static_cast<float>(pool.size_x) - 1.0f);
-        m.z = clampf(m.z, 1.0f, static_cast<float>(pool.size_z) - 1.0f);
+        m.x = clampf(m.x, world_min_x(pool, 1.0f), world_max_x(pool, 1.0f));
+        m.z = clampf(m.z, world_min_z(pool, 1.0f), world_max_z(pool, 1.0f));
 
         // Mob fall damage
         if (!is_flying) {
@@ -1637,8 +1637,10 @@ MCCUDA_HD void step_natural_spawning(
     bool is_night = (env.world_time >= mc::NIGHT_START_TICK && env.world_time <= mc::NIGHT_END_TICK);
     float angle = env.rng.next_float() * 2.0f * mc::PI_F;
     float radius = 16.0f + env.rng.next_float() * 16.0f;
-    int sx = clampi(fast_floor(env.player.x + cosf(angle) * radius), 2, pool.size_x - 3);
-    int sz = clampi(fast_floor(env.player.z + sinf(angle) * radius), 2, pool.size_z - 3);
+    int sx = clampi(fast_floor(env.player.x + cosf(angle) * radius),
+                    static_cast<int>(world_min_x(pool, 2.0f)), static_cast<int>(world_max_x(pool, 2.0f)));
+    int sz = clampi(fast_floor(env.player.z + sinf(angle) * radius),
+                    static_cast<int>(world_min_z(pool, 2.0f)), static_cast<int>(world_max_z(pool, 2.0f)));
     int sy = world_get_sky_height(pool, delta.base_world_id, sx, sz, delta.dimension);
     if (delta.dimension == mc::DIM_OVERWORLD && (sy <= pool.sea_level || sy >= pool.size_y - 3)) return;
     if (sy <= 2 || sy >= pool.size_y - 3) return;

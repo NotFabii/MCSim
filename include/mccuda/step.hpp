@@ -38,7 +38,7 @@ MCCUDA_HD void reset_env(
     // Clear sparse delta table & block tick queue
     for (int i = 0; i < mc::DELTA_TABLE_CAPACITY; ++i) {
         delta.entries[i].occupied = 0;
-        delta.entries[i].key      = 0xFFFFFFFFu;
+        delta.entries[i].key      = DELTA_KEY_EMPTY;
     }
     for (int i = 0; i < mc::MAX_BLOCK_TICKS_PER_ENV; ++i) {
         delta.tick_queue[i].active = 0;
@@ -194,7 +194,7 @@ MCCUDA_HD void build_observations(
         out_player_obs[idx++] = fminf(1.0f, static_cast<float>(inv_count_matching(p, reg, ItemId::CRAFTING_TABLE, 0)) / 4.0f);
         out_player_obs[idx++] = fminf(1.0f, static_cast<float>(inv_count_matching(p, reg, ItemId::FURNACE, 0)) / 4.0f);
         out_player_obs[idx++] = fminf(1.0f, static_cast<float>(inv_count_matching(p, reg, 0xFFFF, 9 /*ARROWS*/)) / 64.0f);
-        out_player_obs[idx++] = static_cast<float>(world_get_biome(pool, delta.base_world_id, fast_floor(p.x), fast_floor(p.z))) / 14.0f;
+        out_player_obs[idx++] = static_cast<float>(world_get_biome(pool, delta.base_world_id, fast_floor(p.x), fast_floor(p.z), delta.dimension)) / 14.0f;
 
         // Remaining 10 floats: compact hotbar item IDs (0..8) + biome sky height delta
         for (int h = 0; h < mc::HOTBAR_SLOTS && idx < mc::OBS_PLAYER_DIM; ++h) {
@@ -374,21 +374,8 @@ MCCUDA_HD void step_env(
         step_random_world_ticks(env, pool, delta, reg);
     }
 
-    // 7B. Seamless Infinite World Chunk Streaming (when crossing window border, shift origin & stream into next base world!)
-    if (env.player.dimension == mc::DIM_OVERWORLD && pool.num_worlds > 1) {
-        int margin = 2;
-        if (env.player.x <= static_cast<float>(margin)) {
-            env.world_origin_x -= (pool.size_x - 8);
-            env.player.x = static_cast<float>(pool.size_x - 6);
-            env.base_world_id = (env.base_world_id + 1) % pool.num_worlds;
-            env.player.y = static_cast<float>(world_get_sky_height(pool, env.base_world_id, fast_floor(env.player.x), fast_floor(env.player.z), 0)) + 0.1f;
-        } else if (env.player.x >= static_cast<float>(pool.size_x - margin)) {
-            env.world_origin_x += (pool.size_x - 8);
-            env.player.x = 6.0f;
-            env.base_world_id = (env.base_world_id + 1) % pool.num_worlds;
-            env.player.y = static_cast<float>(world_get_sky_height(pool, env.base_world_id, fast_floor(env.player.x), fast_floor(env.player.z), 0)) + 0.1f;
-        }
-    }
+    // (Chunk streaming is handled seamlessly via BaseWorldPool's Shared GPU Chunk Cache
+    //  in global coordinates — zero teleports, zero tile swaps, 100% continuous terrain!)
 
     // 8. Check termination / truncation & apply configurable reward preset
     if (env.player.health <= 0.0f) {

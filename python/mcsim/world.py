@@ -202,6 +202,18 @@ def _bind_world_lib(lib: ctypes.CDLL) -> None:
         lib.mccuda_set_cuda_stream.argtypes = [c_vp, c_vp]
         lib.mccuda_set_cuda_stream.restype = c_i32
 
+    if hasattr(lib, "mccuda_stream_stats"):
+        lib.mccuda_stream_stats.argtypes = [c_vp, c_vp, c_vp, c_vp]
+        lib.mccuda_stream_stats.restype = c_i32
+
+    if hasattr(lib, "mccuda_get_block_host"):
+        lib.mccuda_get_block_host.argtypes = [c_vp, c_i32, c_i32, c_i32, c_i32, c_vp]
+        lib.mccuda_get_block_host.restype = c_i32
+
+    if hasattr(lib, "mccuda_set_block_host"):
+        lib.mccuda_set_block_host.argtypes = [c_vp, c_i32, c_i32, c_i32, c_i32, c_u16, c_u8]
+        lib.mccuda_set_block_host.restype = c_i32
+
 
 @dataclass
 class WorldStepResult:
@@ -272,6 +284,40 @@ class WorldSim:
         rc = self._lib.mccuda_set_player_pos(self._handle, int(env_id), int(dimension), float(x), float(y), float(z))
         if rc != 0:
             raise RuntimeError(f"mccuda_set_player_pos failed ({rc})")
+
+    def stream_stats(self) -> dict:
+        """Return GPU Chunk Streaming stats: loaded_chunks, max_chunks, total_generated."""
+        loaded = ctypes.c_int32(0)
+        max_c = ctypes.c_int32(0)
+        total = ctypes.c_int64(0)
+        rc = self._lib.mccuda_stream_stats(
+            self._handle, ctypes.byref(loaded), ctypes.byref(max_c), ctypes.byref(total)
+        )
+        if rc != 0:
+            raise RuntimeError(f"mccuda_stream_stats failed ({rc})")
+        return {
+            "loaded_chunks": int(loaded.value),
+            "max_chunks": int(max_c.value),
+            "total_generated": int(total.value),
+        }
+
+    def get_block(self, env_id: int, x: int, y: int, z: int) -> int:
+        """Read live Copy-on-Write block ID at global (x, y, z) (base pool + streamed chunks + per-env deltas)."""
+        out = ctypes.c_uint16(0)
+        rc = self._lib.mccuda_get_block_host(
+            self._handle, int(env_id), int(x), int(y), int(z), ctypes.byref(out)
+        )
+        if rc != 0:
+            raise RuntimeError(f"mccuda_get_block_host failed ({rc})")
+        return int(out.value)
+
+    def set_block(self, env_id: int, x: int, y: int, z: int, block_id: int, meta: int = 0) -> None:
+        """Write a Copy-on-Write block delta at global (x, y, z) for `env_id`."""
+        rc = self._lib.mccuda_set_block_host(
+            self._handle, int(env_id), int(x), int(y), int(z), int(block_id), int(meta)
+        )
+        if rc != 0:
+            raise RuntimeError(f"mccuda_set_block_host failed ({rc})")
 
     def generate_set_seed(
         self,

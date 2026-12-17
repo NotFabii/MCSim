@@ -19,6 +19,16 @@ int32_t nr263_generate_set_seed_impl(
     int32_t origin_x,
     int32_t origin_z,
     int32_t ow_min_y);
+int32_t nr263_alloc_states_gpu_impl(int32_t num_worlds, void** out_d_states);
+void    nr263_free_states_gpu_impl(void* d_states);
+int32_t nr263_upload_state_gpu_impl(void* d_states, int32_t world_id, int64_t mc_seed, cudaStream_t stream);
+int32_t nr263_generate_chunks_batch_impl(
+    const void*        d_states,
+    const int64_t*     d_world_seeds,
+    BaseWorldPool      pool,
+    const ChunkGenReq* d_reqs,
+    int32_t            num_reqs,
+    cudaStream_t       stream);
 } // namespace mccuda
 
 #include <cuda_runtime.h>
@@ -334,6 +344,161 @@ SimConfig to_sim_config(const MCCudaConfig* c) {
     return s;
 }
 
+static constexpr int32_t CHUNK_DEDUP_SIZE = 1024;
+static constexpr int32_t CHUNK_DEDUP_MASK = CHUNK_DEDUP_SIZE - 1;
+static constexpr int32_t CHUNK_STREAM_RADIUS = 2; // 5x5 chunks = 32..48 blocks around every agent
+
+__global__ void scan_missing_chunks_kernel(
+    const EnvState* envs,
+    BaseWorldPool   pool,
+    int32_t         num_envs,
+    uint64_t*       dedup_keys,
+    ChunkGenReq*    req_queue,
+    int32_t*        req_count)
+{
+    int env_id = blockIdx.x * blockDim.x + threadIdx.x;
+    if (env_id >= num_envs) return;
+    if (pool.max_chunks <= 0) return;
+
+    const EnvState& env = envs[env_id];
+    const int32_t wid = env.base_world_id;
+    const uint8_t dim = env.player.dimension;
+    if (wid < 0 || wid >= pool.num_worlds || dim >= pool.num_dims) return;
+
+    const int32_t pcx = floor_div16(fast_floor(env.player.x));
+    const int32_t pcz = floor_div16(fast_floor(env.player.z));
+
+    for (int32_t dz = -CHUNK_STREAM_RADIUS; dz <= CHUNK_STREAM_RADIUS; ++dz) {
+        for (int32_t dx = -CHUNK_STREAM_RADIUS; dx <= CHUNK_STREAM_RADIUS; ++dx) {
+            int32_t cx = pcx + dx;
+            int32_t cz = pcz + dz;
+            if (chunk_fully_in_base(pool, cx, cz)) continue;
+            if (chunk_cache_find(pool, wid, dim, cx, cz) >= 0) continue;
+
+            uint64_t key = pack_chunk_key(wid, dim, cx, cz);
+            uint32_t slot = static_cast<uint32_t>(hash_u64(key)) & CHUNK_DEDUP_MASK;
+            bool claimed = false;
+            for (int probe = 0; probe < 32; ++probe) {
+                uint32_t idx = (slot + probe) & CHUNK_DEDUP_MASK;
+                unsigned long long prev = atomicCAS(
+                    reinterpret_cast<unsigned long long*>(&dedup_keys[idx]),
+                    static_cast<unsigned long long>(CHUNK_KEY_EMPTY),
+                    static_cast<unsigned long long>(key));
+                if (prev == static_cast<unsigned long long>(CHUNK_KEY_EMPTY)) {
+                    claimed = true;
+                    break;
+                }
+                if (prev == static_cast<unsigned long long>(key)) {
+                    break; // already requested by another env this tick
+                }
+            }
+            if (claimed) {
+                int32_t pos = atomicAdd(req_count, 1);
+                if (pos < MAX_CHUNK_REQS_STEP) {
+                    req_queue[pos] = { wid, cx, cz, -1, dim, {0, 0, 0} };
+                }
+            }
+        }
+    }
+}
+
+__global__ void insert_chunk_hash_kernel(
+    BaseWorldPool      pool,
+    const ChunkGenReq* reqs,
+    int32_t            num_reqs)
+{
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= num_reqs) return;
+    const ChunkGenReq r = reqs[i];
+    uint64_t key  = pack_chunk_key(r.wid, r.dim, r.cx, r.cz);
+    uint32_t mask = static_cast<uint32_t>(pool.chunk_hash_mask);
+    uint32_t slot = static_cast<uint32_t>(hash_u64(key)) & mask;
+    for (int probe = 0; probe < 64; ++probe) {
+        uint32_t idx = (slot + probe) & mask;
+        unsigned long long prev = atomicCAS(
+            reinterpret_cast<unsigned long long*>(&pool.chunk_hash[idx].key),
+            static_cast<unsigned long long>(CHUNK_KEY_EMPTY),
+            static_cast<unsigned long long>(key));
+        if (prev == static_cast<unsigned long long>(CHUNK_KEY_EMPTY) ||
+            prev == static_cast<unsigned long long>(key)) {
+            pool.chunk_hash[idx].slot_idx = r.slot;
+            return;
+        }
+    }
+}
+
+__global__ void rebuild_chunk_hash_kernel(
+    BaseWorldPool   pool,
+    const uint64_t* slot_keys,
+    int32_t         num_slots)
+{
+    int s = blockIdx.x * blockDim.x + threadIdx.x;
+    if (s >= num_slots) return;
+    uint64_t key = slot_keys[s];
+    if (key == CHUNK_KEY_EMPTY) return;
+    uint32_t mask = static_cast<uint32_t>(pool.chunk_hash_mask);
+    uint32_t slot = static_cast<uint32_t>(hash_u64(key)) & mask;
+    for (int probe = 0; probe < 64; ++probe) {
+        uint32_t idx = (slot + probe) & mask;
+        unsigned long long prev = atomicCAS(
+            reinterpret_cast<unsigned long long*>(&pool.chunk_hash[idx].key),
+            static_cast<unsigned long long>(CHUNK_KEY_EMPTY),
+            static_cast<unsigned long long>(key));
+        if (prev == static_cast<unsigned long long>(CHUNK_KEY_EMPTY) ||
+            prev == static_cast<unsigned long long>(key)) {
+            pool.chunk_hash[idx].slot_idx = s;
+            return;
+        }
+    }
+}
+
+__global__ void get_block_single_kernel(
+    const EnvState*     envs,
+    DeltaEntry*         all_deltas,
+    ScheduledBlockTick* all_ticks,
+    BaseWorldPool       pool,
+    int32_t             env_id,
+    int32_t             x,
+    int32_t             y,
+    int32_t             z,
+    uint16_t*           out_block)
+{
+    if (threadIdx.x != 0 || blockIdx.x != 0) return;
+    EnvState& env = const_cast<EnvState&>(envs[env_id]);
+    WorldDeltaView delta{
+        all_deltas + static_cast<size_t>(env_id) * mc::DELTA_TABLE_CAPACITY,
+        all_ticks  + static_cast<size_t>(env_id) * mc::MAX_BLOCK_TICKS_PER_ENV,
+        &env.delta_count,
+        env.base_world_id,
+        env.player.dimension
+    };
+    *out_block = world_get_block(pool, delta, x, y, z);
+}
+
+__global__ void set_block_single_kernel(
+    EnvState*           envs,
+    DeltaEntry*         all_deltas,
+    ScheduledBlockTick* all_ticks,
+    BaseWorldPool       pool,
+    int32_t             env_id,
+    int32_t             x,
+    int32_t             y,
+    int32_t             z,
+    uint16_t            block_id,
+    uint8_t             meta)
+{
+    if (threadIdx.x != 0 || blockIdx.x != 0) return;
+    EnvState& env = envs[env_id];
+    WorldDeltaView delta{
+        all_deltas + static_cast<size_t>(env_id) * mc::DELTA_TABLE_CAPACITY,
+        all_ticks  + static_cast<size_t>(env_id) * mc::MAX_BLOCK_TICKS_PER_ENV,
+        &env.delta_count,
+        env.base_world_id,
+        env.player.dimension
+    };
+    world_set_block(pool, delta, x, y, z, block_id, meta);
+}
+
 } // namespace
 
 struct MCCudaHandle {
@@ -356,8 +521,23 @@ struct MCCudaHandle {
     BiomeProps*         d_biomes;
     RegistryTables      d_reg;
 
-    // Shared CoW Base World Pool
+    // Shared CoW Base World Pool + GPU Chunk Streaming Cache
     BaseWorldPool       d_pool;
+    int32_t             chunk_cache_cap;       // allocated capacity (0 if disabled)
+    int32_t             chunk_allocated;       // number of live chunks in cache
+    int32_t             chunk_next_slot;       // ring-buffer allocation cursor
+    int64_t             total_chunks_generated;
+    void*               d_nr_states;           // NoiseRouter263State[num_worlds] on GPU
+    int64_t*            d_world_seeds;         // int64_t[num_worlds] on GPU
+    int64_t*            h_world_seeds;         // host copy of seeds
+    uint64_t*           h_slot_keys;           // host shadow of live chunk keys per slot
+    uint64_t*           d_slot_keys;           // device mirror for fast hash rebuild
+    uint64_t*           d_req_dedup;           // [CHUNK_DEDUP_SIZE]
+    ChunkGenReq*        d_req_queue;           // [MAX_CHUNK_REQS_STEP]
+    ChunkGenReq*        h_req_queue;           // pinned/host staging [MAX_CHUNK_REQS_STEP]
+    int32_t*            d_req_count;
+    int32_t*            h_pinned_req_count;
+    uint16_t*           d_single_block;
 
     // Per-Env State + Sparse Deltas + Tick Queues
     EnvState*           d_envs;
@@ -374,6 +554,98 @@ struct MCCudaHandle {
     uint8_t*            d_done_buf;
     float*              d_stats_buf;
 };
+
+namespace {
+
+int32_t reset_chunk_cache(MCCudaHandle* h) {
+    if (!h || h->chunk_cache_cap <= 0) return 0;
+    size_t hash_size = static_cast<size_t>(h->d_pool.chunk_hash_mask + 1);
+    CUDA_CHECK_RET(cudaMemsetAsync(h->d_pool.chunk_hash, 0xFF, sizeof(ChunkHashEntry) * hash_size, h->stream), -1);
+    for (int32_t i = 0; i < h->chunk_cache_cap; ++i) {
+        h->h_slot_keys[i] = CHUNK_KEY_EMPTY;
+    }
+    h->chunk_allocated = 0;
+    h->chunk_next_slot = 0;
+    return 0;
+}
+
+int32_t ensure_chunks_streamed(MCCudaHandle* h) {
+    if (!h || h->d_pool.max_chunks <= 0 || !h->d_nr_states) return 0;
+
+    // Loop until all agents' 5x5 chunk neighborhoods are resident in GPU cache
+    for (int pass = 0; pass < 8; ++pass) {
+        CUDA_CHECK_RET(cudaMemsetAsync(h->d_req_dedup, 0xFF, sizeof(uint64_t) * CHUNK_DEDUP_SIZE, h->stream), -1);
+        CUDA_CHECK_RET(cudaMemsetAsync(h->d_req_count, 0, sizeof(int32_t), h->stream), -1);
+
+        int threads = 128;
+        int blocks  = (h->num_envs + threads - 1) / threads;
+        scan_missing_chunks_kernel<<<blocks, threads, 0, h->stream>>>(
+            h->d_envs, h->d_pool, h->num_envs,
+            h->d_req_dedup, h->d_req_queue, h->d_req_count);
+        CUDA_CHECK_RET(cudaGetLastError(), -2);
+
+        CUDA_CHECK_RET(cudaMemcpyAsync(
+            h->h_pinned_req_count, h->d_req_count, sizeof(int32_t),
+            cudaMemcpyDeviceToHost, h->stream), -3);
+        CUDA_CHECK_RET(cudaStreamSynchronize(h->stream), -4);
+
+        int32_t total_req = *h->h_pinned_req_count;
+        if (total_req <= 0) return 0;
+
+        int32_t n = (total_req > MAX_CHUNK_REQS_STEP) ? MAX_CHUNK_REQS_STEP : total_req;
+        CUDA_CHECK_RET(cudaMemcpyAsync(
+            h->h_req_queue, h->d_req_queue, sizeof(ChunkGenReq) * static_cast<size_t>(n),
+            cudaMemcpyDeviceToHost, h->stream), -5);
+        CUDA_CHECK_RET(cudaStreamSynchronize(h->stream), -6);
+
+        bool need_rebuild = false;
+        for (int32_t i = 0; i < n; ++i) {
+            int32_t slot = h->chunk_next_slot % h->d_pool.max_chunks;
+            h->chunk_next_slot++;
+            if (h->chunk_allocated < h->d_pool.max_chunks) {
+                h->chunk_allocated++;
+            } else {
+                need_rebuild = true;
+            }
+            h->h_req_queue[i].slot = slot;
+            h->h_slot_keys[slot] = pack_chunk_key(
+                h->h_req_queue[i].wid, h->h_req_queue[i].dim,
+                h->h_req_queue[i].cx,  h->h_req_queue[i].cz);
+        }
+
+        CUDA_CHECK_RET(cudaMemcpyAsync(
+            h->d_req_queue, h->h_req_queue, sizeof(ChunkGenReq) * static_cast<size_t>(n),
+            cudaMemcpyHostToDevice, h->stream), -7);
+
+        // Generate all n missing 16 x size_y x 16 MC 26.3 chunks in parallel in __shared__ memory!
+        int32_t rc = nr263_generate_chunks_batch_impl(
+            h->d_nr_states, h->d_world_seeds, h->d_pool, h->d_req_queue, n, h->stream);
+        if (rc != 0) return -8;
+
+        // Publish generated chunks into GPU Chunk Hash Table
+        if (!need_rebuild) {
+            int hblocks = (n + 255) / 256;
+            insert_chunk_hash_kernel<<<hblocks, 256, 0, h->stream>>>(h->d_pool, h->d_req_queue, n);
+            CUDA_CHECK_RET(cudaGetLastError(), -9);
+        } else {
+            size_t hash_size = static_cast<size_t>(h->d_pool.chunk_hash_mask + 1);
+            CUDA_CHECK_RET(cudaMemsetAsync(h->d_pool.chunk_hash, 0xFF, sizeof(ChunkHashEntry) * hash_size, h->stream), -10);
+            CUDA_CHECK_RET(cudaMemcpyAsync(
+                h->d_slot_keys, h->h_slot_keys, sizeof(uint64_t) * static_cast<size_t>(h->d_pool.max_chunks),
+                cudaMemcpyHostToDevice, h->stream), -11);
+            int rblocks = (h->d_pool.max_chunks + 255) / 256;
+            rebuild_chunk_hash_kernel<<<rblocks, 256, 0, h->stream>>>(
+                h->d_pool, h->d_slot_keys, h->d_pool.max_chunks);
+            CUDA_CHECK_RET(cudaGetLastError(), -12);
+        }
+
+        h->total_chunks_generated += n;
+        if (total_req <= MAX_CHUNK_REQS_STEP) break;
+    }
+    return 0;
+}
+
+} // namespace
 
 extern "C" {
 
@@ -438,11 +710,41 @@ MCCUDA_API MCCudaHandle* mccuda_create(int32_t num_envs, const MCCudaConfig* cfg
     h->d_pool.size_y     = h->cfg.world_size_y;
     h->d_pool.size_z     = h->cfg.world_size_z;
     h->d_pool.sea_level  = h->cfg.sea_level;
+    h->d_pool.origin_x   = -(h->cfg.world_size_x / 2);
+    h->d_pool.origin_z   = -(h->cfg.world_size_z / 2);
+    h->d_pool.ow_min_y   = 63 - h->cfg.sea_level;
 
     cudaMalloc(&h->d_pool.blocks,    sizeof(uint16_t) * nw_total * wvol);
     cudaMalloc(&h->d_pool.meta,      sizeof(uint8_t)  * nw_total * wvol);
     cudaMalloc(&h->d_pool.heightmap, sizeof(uint8_t)  * nw_total * warea);
     cudaMalloc(&h->d_pool.biomes,    sizeof(uint8_t)  * nw_total * warea);
+
+    // 2B. Allocate Shared GPU Chunk Cache for seamless infinite MC 26.3 chunk streaming!
+    h->chunk_cache_cap = (num_envs <= 64) ? 1024 : 2048;
+    int32_t hash_size  = h->chunk_cache_cap * 4; // load factor <= 0.25 -> ~1.12 avg probes
+    size_t cvol        = static_cast<size_t>(h->cfg.world_size_y) * CHUNK_AREA;
+    h->d_pool.max_chunks      = (h->cfg.worldgen_mode == mc::WORLDGEN_NOISEROUTER) ? h->chunk_cache_cap : 0;
+    h->d_pool.chunk_hash_mask = hash_size - 1;
+
+    cudaMalloc(&h->d_pool.chunk_blocks,    sizeof(uint16_t) * static_cast<size_t>(h->chunk_cache_cap) * cvol);
+    cudaMalloc(&h->d_pool.chunk_meta,      sizeof(uint8_t)  * static_cast<size_t>(h->chunk_cache_cap) * cvol);
+    cudaMalloc(&h->d_pool.chunk_heightmap, sizeof(uint8_t)  * static_cast<size_t>(h->chunk_cache_cap) * CHUNK_AREA);
+    cudaMalloc(&h->d_pool.chunk_biomes,    sizeof(uint8_t)  * static_cast<size_t>(h->chunk_cache_cap) * CHUNK_AREA);
+    cudaMalloc(&h->d_pool.chunk_hash,      sizeof(ChunkHashEntry) * static_cast<size_t>(hash_size));
+
+    nr263_alloc_states_gpu_impl(h->cfg.num_base_worlds, &h->d_nr_states);
+    cudaMalloc(&h->d_world_seeds, sizeof(int64_t) * static_cast<size_t>(h->cfg.num_base_worlds));
+    h->h_world_seeds = new int64_t[h->cfg.num_base_worlds]();
+    h->h_slot_keys   = new uint64_t[h->chunk_cache_cap];
+    cudaMalloc(&h->d_slot_keys, sizeof(uint64_t) * static_cast<size_t>(h->chunk_cache_cap));
+    cudaMalloc(&h->d_req_dedup, sizeof(uint64_t) * CHUNK_DEDUP_SIZE);
+    cudaMalloc(&h->d_req_queue, sizeof(ChunkGenReq) * MAX_CHUNK_REQS_STEP);
+    h->h_req_queue = new ChunkGenReq[MAX_CHUNK_REQS_STEP]();
+    cudaMalloc(&h->d_req_count, sizeof(int32_t));
+    cudaMallocHost(&h->h_pinned_req_count, sizeof(int32_t));
+    *h->h_pinned_req_count = 0;
+    cudaMalloc(&h->d_single_block, sizeof(uint16_t));
+    reset_chunk_cache(h);
 
     // 3. Allocate Per-Environment States & CoW Delta Tables
     cudaMalloc(&h->d_envs,   sizeof(EnvState) * num_envs);
@@ -483,6 +785,22 @@ MCCUDA_API void mccuda_destroy(MCCudaHandle* h) {
     cudaFree(h->d_pool.meta);
     cudaFree(h->d_pool.heightmap);
     cudaFree(h->d_pool.biomes);
+    cudaFree(h->d_pool.chunk_blocks);
+    cudaFree(h->d_pool.chunk_meta);
+    cudaFree(h->d_pool.chunk_heightmap);
+    cudaFree(h->d_pool.chunk_biomes);
+    cudaFree(h->d_pool.chunk_hash);
+    nr263_free_states_gpu_impl(h->d_nr_states);
+    cudaFree(h->d_world_seeds);
+    delete[] h->h_world_seeds;
+    delete[] h->h_slot_keys;
+    cudaFree(h->d_slot_keys);
+    cudaFree(h->d_req_dedup);
+    cudaFree(h->d_req_queue);
+    delete[] h->h_req_queue;
+    cudaFree(h->d_req_count);
+    if (h->h_pinned_req_count) cudaFreeHost(h->h_pinned_req_count);
+    cudaFree(h->d_single_block);
     cudaFree(h->d_envs);
     cudaFree(h->d_deltas);
     cudaFree(h->d_ticks);
@@ -515,21 +833,34 @@ MCCUDA_API int32_t mccuda_generate_worlds(MCCudaHandle* h, uint64_t seed) {
     if (!h) return -1;
     CUDA_CHECK_RET(cudaSetDevice(h->device_id), -1);
 
+    reset_chunk_cache(h);
+
     // Default (worldgen_mode == 0): Official compiled MC 26.3 NoiseRouter (Overworld + Nether + End)
     if (h->cfg.worldgen_mode == mc::WORLDGEN_NOISEROUTER) {
         const int32_t ow_min_y = 63 - h->d_pool.sea_level;
         const int32_t ox = -(h->d_pool.size_x / 2);
         const int32_t oz = -(h->d_pool.size_z / 2);
+        h->d_pool.origin_x   = ox;
+        h->d_pool.origin_z   = oz;
+        h->d_pool.ow_min_y   = ow_min_y;
+        h->d_pool.max_chunks = h->chunk_cache_cap;
         for (int32_t w = 0; w < h->d_pool.num_worlds; ++w) {
             const uint64_t wseed_u = (w == 0) ? seed : (seed ^ (static_cast<uint64_t>(w) * 0x9E3779B97F4A7C15ULL));
+            h->h_world_seeds[w] = static_cast<int64_t>(wseed_u);
+            nr263_upload_state_gpu_impl(h->d_nr_states, w, h->h_world_seeds[w], h->stream);
             const int32_t rc = nr263_generate_set_seed_impl(
-                h->d_pool, h->stream, w, static_cast<int64_t>(wseed_u), ox, oz, ow_min_y);
+                h->d_pool, h->stream, w, h->h_world_seeds[w], ox, oz, ow_min_y);
             if (rc != 0) return rc;
         }
+        CUDA_CHECK_RET(cudaMemcpyAsync(
+            h->d_world_seeds, h->h_world_seeds,
+            sizeof(int64_t) * static_cast<size_t>(h->d_pool.num_worlds),
+            cudaMemcpyHostToDevice, h->stream), -5);
         return 0;
     }
 
-    // Fast legacy synthetic worldgen (worldgen_mode == 1)
+    // Fast legacy synthetic worldgen (worldgen_mode == 1): bounded synthetic world
+    h->d_pool.max_chunks = 0;
     int total_cols = h->d_pool.num_worlds * h->d_pool.size_x * h->d_pool.size_z;
     int threads = 256;
     int blocks = (total_cols + threads - 1) / threads;
@@ -557,6 +888,16 @@ MCCUDA_API int32_t mccuda_generate_set_seed(
 {
     if (!h || world_id < 0 || world_id >= h->d_pool.num_worlds) return -1;
     CUDA_CHECK_RET(cudaSetDevice(h->device_id), -1);
+    h->d_pool.origin_x   = origin_x;
+    h->d_pool.origin_z   = origin_z;
+    h->d_pool.ow_min_y   = ow_min_y;
+    h->d_pool.max_chunks = h->chunk_cache_cap;
+    h->h_world_seeds[world_id] = mc_seed;
+    nr263_upload_state_gpu_impl(h->d_nr_states, world_id, mc_seed, h->stream);
+    CUDA_CHECK_RET(cudaMemcpyAsync(
+        h->d_world_seeds + world_id, &h->h_world_seeds[world_id],
+        sizeof(int64_t), cudaMemcpyHostToDevice, h->stream), -2);
+    reset_chunk_cache(h);
     return nr263_generate_set_seed_impl(h->d_pool, h->stream, world_id, mc_seed, origin_x, origin_z, ow_min_y);
 }
 
@@ -644,6 +985,10 @@ MCCUDA_API int32_t mccuda_step_gpu(
 {
     if (!h) return -1;
     CUDA_CHECK_RET(cudaSetDevice(h->device_id), -1);
+    if (h->d_pool.max_chunks > 0) {
+        int32_t src = ensure_chunks_streamed(h);
+        if (src != 0) return src;
+    }
     int threads = 128;
     int blocks  = (h->num_envs + threads - 1) / threads;
     step_envs_kernel<<<blocks, threads, 0, h->stream>>>(
@@ -728,6 +1073,11 @@ MCCUDA_API int32_t mccuda_set_player_pos(MCCudaHandle* h, int32_t env_id, uint8_
     CUDA_CHECK_RET(cudaSetDevice(h->device_id), -1);
     set_player_pos_kernel<<<1, 1, 0, h->stream>>>(h->d_envs, env_id, dimension, x, y, z);
     CUDA_CHECK_RET(cudaStreamSynchronize(h->stream), -2);
+    if (h->d_pool.max_chunks > 0) {
+        int32_t src = ensure_chunks_streamed(h);
+        if (src != 0) return src;
+        CUDA_CHECK_RET(cudaStreamSynchronize(h->stream), -3);
+    }
     return 0;
 }
 
@@ -802,6 +1152,53 @@ MCCUDA_API int32_t mccuda_sync(MCCudaHandle* h) {
 MCCUDA_API int32_t mccuda_set_cuda_stream(MCCudaHandle* h, void* cuda_stream) {
     if (!h) return -1;
     h->stream = cuda_stream ? reinterpret_cast<cudaStream_t>(cuda_stream) : h->owned_stream;
+    return 0;
+}
+
+MCCUDA_API int32_t mccuda_stream_stats(
+    const MCCudaHandle* h,
+    int32_t*            out_loaded_chunks,
+    int32_t*            out_max_chunks,
+    int64_t*            out_total_generated)
+{
+    if (!h) return -1;
+    if (out_loaded_chunks)   *out_loaded_chunks   = h->chunk_allocated;
+    if (out_max_chunks)      *out_max_chunks      = h->d_pool.max_chunks;
+    if (out_total_generated) *out_total_generated = h->total_chunks_generated;
+    return 0;
+}
+
+MCCUDA_API int32_t mccuda_get_block_host(
+    MCCudaHandle* h,
+    int32_t       env_id,
+    int32_t       x,
+    int32_t       y,
+    int32_t       z,
+    uint16_t*     out_block_id)
+{
+    if (!h || !out_block_id || env_id < 0 || env_id >= h->num_envs) return -1;
+    CUDA_CHECK_RET(cudaSetDevice(h->device_id), -1);
+    get_block_single_kernel<<<1, 1, 0, h->stream>>>(
+        h->d_envs, h->d_deltas, h->d_ticks, h->d_pool, env_id, x, y, z, h->d_single_block);
+    CUDA_CHECK_RET(cudaMemcpyAsync(out_block_id, h->d_single_block, sizeof(uint16_t), cudaMemcpyDeviceToHost, h->stream), -2);
+    CUDA_CHECK_RET(cudaStreamSynchronize(h->stream), -3);
+    return 0;
+}
+
+MCCUDA_API int32_t mccuda_set_block_host(
+    MCCudaHandle* h,
+    int32_t       env_id,
+    int32_t       x,
+    int32_t       y,
+    int32_t       z,
+    uint16_t      block_id,
+    uint8_t       meta)
+{
+    if (!h || env_id < 0 || env_id >= h->num_envs) return -1;
+    CUDA_CHECK_RET(cudaSetDevice(h->device_id), -1);
+    set_block_single_kernel<<<1, 1, 0, h->stream>>>(
+        h->d_envs, h->d_deltas, h->d_ticks, h->d_pool, env_id, x, y, z, block_id, meta);
+    CUDA_CHECK_RET(cudaStreamSynchronize(h->stream), -2);
     return 0;
 }
 
