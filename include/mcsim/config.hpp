@@ -64,9 +64,9 @@ struct SimConfig {
 
 inline SimConfig default_sword_config() {
     SimConfig cfg{};
-    cfg.arena_half_x           = 12.0f;
-    cfg.arena_half_z           = 12.0f;
-    cfg.arena_height           = 16.0f;
+    cfg.arena_half_x           = 30.0f; // 60x60 standard duel arena
+    cfg.arena_half_z           = 30.0f;
+    cfg.arena_height           = 24.0f;
 
     cfg.max_ticks              = 2400; // 2 minutes @ 20 TPS
     cfg.spawn_distance_min     = 5.0f;
@@ -165,9 +165,9 @@ inline SimConfig default_diapot_config() {
 // 64 Wind Charges, 16 Ender Pearls, 16 Golden Apples, 2 Totems of Undying, Shield.
 inline SimConfig default_mace_config() {
     SimConfig cfg = default_sword_config();
-    cfg.arena_half_x           = 24.0f;
-    cfg.arena_half_z           = 24.0f;
-    cfg.arena_height           = 40.0f;
+    cfg.arena_half_x           = 60.0f;  // 120x120x120 standard ElyMace arena
+    cfg.arena_half_z           = 60.0f;
+    cfg.arena_height           = 120.0f;
     cfg.max_ticks              = 3600; // 3 minutes @ 20 TPS
     cfg.spawn_distance_min     = 10.0f;
     cfg.spawn_distance_max     = 16.0f;
